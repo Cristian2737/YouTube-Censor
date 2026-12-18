@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-18T01:07:00Z",
-  "description": "YouTube Censor 0.11.0 alpha. More precise caption timing, speed-aware muting, editable words and channel whitelist. Independent Morphe-derived bundle.",
-  "download_url": "https://github.com/Cristian2737/YouTube-Censor/releases/download/v0.11.0/youtube-censor.mpp",
+  "created_at": "2026-12-18T19:57:57Z",
+  "description": "YouTube Censor 0.14.0 alpha. Matches creator captions to automatic word times and mutes decoded audio on supported players. Independent Morphe-derived bundle.",
+  "download_url": "https://github.com/Cristian2737/YouTube-Censor/releases/download/v0.14.0/youtube-censor.mpp",
   "signature_download_url": "",
-  "version": "0.11.0"
+  "version": "0.14.0"
 }
