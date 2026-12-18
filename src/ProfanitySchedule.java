@@ -26,9 +26,20 @@ final class ProfanitySchedule {
     private static final Pattern CAPTION_WORD = Pattern.compile(
             "\\[[\\s\\p{Z}]*_+[\\s\\p{Z}]*\\]|[\\p{L}\\p{N}_][^\\s\\p{Z}]*");
 
+    private static final Pattern SOUND = Pattern.compile(
+            "(?iu)\\s*\\[\\s*(?:snorts?|laughs?|laughter|applause|music|sighs?|gasps?|breathes?|chuckles?|coughs?|cheering|clears throat)\\s*\\]\\s*");
+
     record Window(long start, long end) {}
-    record Scan(List<Window> windows, int captionCount, int segmentCount, int matchCount, int timedTransitions) {}
-    private record Piece(int charStart, int charEnd, long timeStart, long timeEnd,
+    record Scan(List<Window> windows, int captionCount, int segmentCount, int matchCount, int timedTransitions,
+                int words, int timedWords, int skipped, long[] anchors) {
+        Scan(List<Window> w, int c, int s, int m, int t, int n, int a, int k) {
+            this(w,c,s,m,t,n,a,k,new long[0]);
+        }
+        boolean dense() {
+            return timedTransitions > 0 && words > 0 && 5L * timedWords >= 4L * words;
+        }
+    }
+    record Piece(int charStart, int charEnd, long timeStart, long timeEnd,
                          boolean approximate, boolean anchoredWord) {}
 
     private ProfanitySchedule() {}
@@ -48,6 +59,13 @@ final class ProfanitySchedule {
         pieces.add(new Piece(from, text.length(), begin, end, approximate, anchored && singleWord(part)));
     }
 
+    private static int words(String text) {
+        int count = 0;
+        Matcher tokens = CAPTION_WORD.matcher(text);
+        while (tokens.find()) count++;
+        return count;
+    }
+
     private static boolean singleWord(String text) {
         Matcher tokens = CAPTION_WORD.matcher(text);
         return tokens.find() && !tokens.find();
@@ -56,7 +74,7 @@ final class ProfanitySchedule {
     // Test only the unmatched prefix or suffix. Whitespace, quotes and
     // punctuation in a timestamped word cost no speech time. A deliberately
     // partial match inside a word still uses character interpolation.
-    private static boolean decoration(CharSequence text, int begin, int end) {
+    static boolean decoration(CharSequence text, int begin, int end) {
         for (int i = begin; i < end;) {
             int c = Character.codePointAt(text, i);
             if (Character.isLetterOrDigit(c) || c == '_') return false;
@@ -135,15 +153,31 @@ final class ProfanitySchedule {
 
     static Scan scan(Document document, Pattern words, long beforeMs, long fallbackDurationMs,
                      boolean shortEstimates, boolean automatic) {
+        return scan(document, words, beforeMs, fallbackDurationMs, shortEstimates, automatic, false);
+    }
+
+    /** In dialogue mode only use individually delimited words. A missing
+     * timestamp is not evidence that a whole sentence should be silenced. */
+    static Scan scan(Document document, Pattern words, long beforeMs, long fallbackDurationMs,
+                     boolean shortEstimates, boolean automatic, boolean dialogue) {
+        return scan(document,words,beforeMs,fallbackDurationMs,shortEstimates,automatic,dialogue,null);
+    }
+
+    static Scan scan(Document document, Pattern words, long beforeMs, long fallbackDurationMs,
+                     boolean shortEstimates, boolean automatic, boolean dialogue, ProfanityAlignment.Track track) {
+        if (dialogue) {
+            beforeMs = 0;
+            fallbackDurationMs = 1500;
+        }
         if (document == null || words == null) {
-            return new Scan(Collections.emptyList(), 0, 0, 0, 0);
+            return new Scan(Collections.emptyList(), 0, 0, 0, 0, 0, 0, 0);
         }
         beforeMs = Math.max(0, Math.min(500, beforeMs));
         fallbackDurationMs = Math.max(100, Math.min(5000, fallbackDurationMs));
 
         NodeList captions = document.getElementsByTagName("p");
         if (captions.getLength() > MAX_CAPTIONS) {
-            return new Scan(Collections.emptyList(), 0, 0, 0, 0);
+            return new Scan(Collections.emptyList(), 0, 0, 0, 0, 0, 0, 0);
         }
         // Rolling captions remain visible after the next line starts. Their
         // display duration must not be treated as the last word's speech duration.
@@ -206,15 +240,24 @@ final class ProfanitySchedule {
                 append(fullText, pieces, group.toString(), wordStart, stop, true, true);
             }
             if (fullText.length() > MAX_TEXT_CHARS) {
-                return new Scan(Collections.emptyList(), parsedCaptions, parsedSegments, 0, 0);
+                return new Scan(Collections.emptyList(), parsedCaptions, parsedSegments, 0, 0, 0, 0, 0);
             }
         }
 
+        int totalWords = 0, timedWords = 0, skipped = 0;
+        for (Piece p : pieces) {
+            int size = p.anchoredWord() ? 1 : words(fullText.substring(p.charStart(), p.charEnd()));
+            totalWords += size;
+            if (p.anchoredWord()) timedWords++;
+        }
+
+        if (track!=null) track.read(fullText,pieces);
         ArrayList<Window> found = new ArrayList<>();
         Matcher match = words.matcher(fullText);
         int matchCount = 0;
         while (match.find() && matchCount < MAX_MATCHES) {
             if (match.start() == match.end()) continue;
+            if (track!=null && !automatic) track.target(fullText,match.start(),match.end());
             Piece first = locate(pieces, match.start());
             Piece last = locate(pieces, match.end() - 1);
             if (first == null || last == null
@@ -224,9 +267,40 @@ final class ProfanitySchedule {
                     && decoration(fullText, first.charStart(), match.start());
             boolean wholeEnd = last.anchoredWord()
                     && decoration(fullText, match.end(), last.charEnd());
+            if (dialogue) {
+                // Reject an estimated line, partial match or a regex spanning
+                // unanchored speech. Consecutive matches stay separate whenever
+                // there is any intervening clean speech.
+                boolean bounded = wholeStart && wholeEnd;
+                if (bounded && first != last) {
+                    int index = Collections.binarySearch(pieces, first, Comparator.comparingInt(Piece::charStart));
+                    for (; index < pieces.size() && pieces.get(index).charStart() <= last.charStart(); index++) {
+                        Piece p = pieces.get(index);
+                        if (!p.anchoredWord() && !decoration(fullText,p.charStart(),p.charEnd())) {
+                            bounded = false;
+                            break;
+                        }
+                    }
+                }
+                if (!bounded || last.timeEnd() <= first.timeStart()) {
+                    skipped++;
+                    matchCount++;
+                    continue;
+                }
+            }
             long start = wholeStart ? first.timeStart()
                     : approximateStart(first, match.start(), shortEstimates);
             long to = wholeEnd ? last.timeEnd() : approximateEnd(last, match.end(), shortEstimates);
+            // A nonverbal cue can interrupt the timestamp of an extremely
+            // short last word. Borrow only from a known sound annotation,
+            // never from another spoken word or a redaction placeholder.
+            if (dialogue && automatic && wholeEnd && to-last.timeStart()<70) {
+                Piece sound = locate(pieces,last.charEnd());
+                if (sound!=null && sound.timeStart()==to && sound.timeEnd()>to
+                        && SOUND.matcher(fullText).region(sound.charStart(),sound.charEnd()).matches()) {
+                    to=Math.min(sound.timeEnd(),last.timeStart()+90);
+                }
+            }
             // A single global offset cannot correct both early and late
             // automatic captions. Allow one 40 ms ASR step before the normal
             // lead, plus a short tail that tapers to zero across long gaps.
@@ -247,7 +321,7 @@ final class ProfanitySchedule {
             matchCount++;
         }
         if (found.isEmpty()) {
-            return new Scan(Collections.emptyList(), parsedCaptions, parsedSegments, matchCount, timedTransitions);
+            return new Scan(Collections.emptyList(), parsedCaptions, parsedSegments, matchCount, timedTransitions, totalWords, timedWords, skipped);
         }
         found.sort(Comparator.comparingLong(Window::start));
         ArrayList<Window> merged = new ArrayList<>();
@@ -263,7 +337,9 @@ final class ProfanitySchedule {
             }
         }
         merged.add(previous);
+        long[] anchors=dialogue && automatic ? pieces.stream().filter(Piece::anchoredWord)
+                .mapToLong(Piece::timeStart).sorted().distinct().toArray() : new long[0];
         return new Scan(Collections.unmodifiableList(merged),
-                parsedCaptions, parsedSegments, matchCount, timedTransitions);
+                parsedCaptions, parsedSegments, matchCount, timedTransitions, totalWords, timedWords, skipped, anchors);
     }
 }

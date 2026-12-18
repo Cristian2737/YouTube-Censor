@@ -140,6 +140,32 @@ public final class ProfanityScheduleTest {
         var zero = doc("<p t=\"3500\" d=\"3000\"><s t=\"0\">hello</s><s t=\"0\"> there</s></p>");
         check(ProfanitySchedule.scan(zero,all,0,1500,true,true).timedTransitions()==0,
                 "sentence-only zero offsets cannot block word timing");
+        var clean = ProfanitySchedule.scan(spaced,all,150,1500,true,true,true);
+        check(clean.windows().equals(java.util.List.of(new ProfanitySchedule.Window(1000,1300),
+                new ProfanitySchedule.Window(1400,1700))), "protect the 100 ms clean word between two targets");
+        check(clean.dense() && clean.skipped()==0, "count individual words");
+        var unsure=ProfanitySchedule.scan(sentence,all,150,1500,true,true,true);
+        check(!unsure.dense() && unsure.windows().isEmpty() && unsure.skipped()==1,
+                "never sacrifice clean speech when individual timing is absent");
+        var sparse=ProfanitySchedule.scan(doc("<p t=\"1000\" d=\"3000\"><s>hello a b c d e</s>"
+                + "<s t=\"950\"> shit</s><s t=\"1210\"> now</s></p>"),all,150,1500,true,true,true);
+        check(!sparse.dense() && sparse.timedWords()==2 && sparse.words()==8,
+                "two genuine offsets in a sentence do not make a word-timed track");
+        check(sparse.windows().equals(java.util.List.of(new ProfanitySchedule.Window(1950,2210))),
+                "preserve a measured word inside a sparse transcript");
+        var middle = ProfanitySchedule.scan(doc("<p t=\"1000\" d=\"1600\"><s>Jesus</s>"
+                + "<s t=\"400\"> and</s><s t=\"650\"> Christ</s><s t=\"1200\"> today</s></p>"),
+                all,0,1500,true,true,true);
+        check(middle.windows().equals(java.util.List.of(new ProfanitySchedule.Window(1000,1400),
+                new ProfanitySchedule.Window(1650,2200))),"keep ordinary words inside separated matches");
+        for (String label: new String[]{"[snorts]", "[laughter]", "it", "[ __ ]", "[snorts] we"}) {
+            var audioTag=ProfanitySchedule.scan(doc("<p t=\"2000\" d=\"1000\"><s>okay</s>"
+                    + "<s t=\"240\"> damn</s><s t=\"260\"> "+label+"</s><s t=\"320\"> we</s></p>"),
+                    ProfanityRules.compile(true,false,"","",true),0,1500,true,true,true);
+            long stop=audioTag.windows().get(0).end();
+            check(stop==(label.equals("it") || label.equals("[snorts] we") ? 2260 : 2320),
+                    "sound annotation must never consume following speech "+label);
+        }
         System.out.println("PASS: " + checks + " profanity-rule and timing checks");
     }
 }

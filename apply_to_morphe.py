@@ -33,7 +33,7 @@ def install(root: Path) -> None:
     java = root / "extensions/youtube/src/main/java/app/morphe/extension/youtube"
     kotlin = root / "patches/src/main/kotlin/app/morphe/patches/youtube"
 
-    for name in ("ProfanityRules.java", "ProfanitySchedule.java", "ProfanityFilterPatch.java", "ProfanityWebCaptions.java", "ProfanityWordsPreference.java", "ProfanityChannels.java", "ProfanityChannelWhitelist.java", "ProfanityChannelsPreference.java"):
+    for name in ("ProfanityAlignment.java", "ProfanityAudio.java", "ProfanityWordTimings.java", "ProfanityRules.java", "ProfanitySchedule.java", "ProfanityFilterPatch.java", "ProfanityWebCaptions.java", "ProfanityWordsPreference.java", "ProfanityChannels.java", "ProfanityChannelWhitelist.java", "ProfanityChannelsPreference.java"):
         source = HERE / "src" / name
         target = java / "patches" / name
         if target.is_file() and target.read_bytes() != source.read_bytes():
@@ -179,7 +179,7 @@ def install(root: Path) -> None:
     <string name="morphe_profanity_words_editor_title">Censored words and phrases</string>
     <string name="morphe_profanity_words_editor_summary">View, add, edit or remove words and phrases.</string>
     <string name="morphe_profanity_timing_title">Mute timing</string>
-    <string name="morphe_profanity_timing_summary">Word timing, mute padding and fallback duration.</string>
+    <string name="morphe_profanity_timing_summary">Word timing and protection for surrounding speech.</string>
     <string name="morphe_profanity_advanced_title">Advanced settings</string>
     <string name="morphe_profanity_advanced_summary">Regex, matching, caption style and troubleshooting.</string>
     <string name="morphe_profanity_censor_captions_title">Censor caption text</string>
@@ -189,17 +189,17 @@ def install(root: Path) -> None:
     <string name="morphe_profanity_word_boundary_title">Match word boundaries</string>
     <string name="morphe_profanity_word_boundary_summary">Avoid partial-word matches for normal words</string>
     <string name="morphe_profanity_web_timing_title">Fetch word timing on this device</string>
-    <string name="morphe_profanity_web_timing_summary">Request richer captions directly from YouTube, even with CC hidden. No computer or external service. Falls back to loaded captions when unavailable.</string>
-    <string name="morphe_profanity_short_estimates_title">Short mutes for sentence-only captions</string>
-    <string name="morphe_profanity_short_estimates_summary">Estimate the word position without broad padding. May miss speech when captions are misaligned. Turn off for broader coverage; restart after changing.</string>
+    <string name="morphe_profanity_web_timing_summary">Get word timestamps directly from YouTube even with CC hidden. No companion app is needed.</string>
+    <string name="morphe_profanity_short_estimates_title">Protect surrounding dialogue</string>
+    <string name="morphe_profanity_short_estimates_summary">Only mute individually timed words, with no extra padding. Untimed matches can be heard. Turn off to use estimates and padding. Restart after changing.</string>
     <string name="morphe_profanity_mute_buffer_title">Mute before word (milliseconds)</string>
-    <string name="morphe_profanity_mute_buffer_summary">0–500; defaults to 150</string>
+    <string name="morphe_profanity_mute_buffer_summary">For estimated mode only. 0–500 ms, default 150.</string>
     <string name="morphe_profanity_mute_duration_title">Fallback mute duration (milliseconds)</string>
-    <string name="morphe_profanity_mute_duration_summary">100–5000; defaults to 1500 when precise word timing is unavailable</string>
+    <string name="morphe_profanity_mute_duration_summary">For estimated mode only. 100–5000 ms, default 1500.</string>
     <string name="morphe_profanity_censor_style_title">Caption censor style</string>
     <string name="morphe_profanity_censor_style_summary">Asterisks, [censored], hide or blocks</string>
     <string name="morphe_profanity_diagnostics_title">Show filter diagnostics</string>
-    <string name="morphe_profanity_diagnostics_summary">Show the number of detected mute intervals when captions load</string>
+    <string name="morphe_profanity_diagnostics_summary">Show the active source, timed words, mute intervals and uncertain matches skipped.</string>
     <string name="morphe_profanity_test_audio_title">Test audio muting (first 5 seconds)</string>
     <string name="morphe_profanity_test_audio_summary">Temporarily silence the first five seconds of each video to test audio controls; turn off afterward</string>
 </resources>''')
@@ -237,7 +237,7 @@ def install(root: Path) -> None:
         source = "https://github.com/Cristian2737/YouTube-Censor"
         author = "Cristian2737"''')
 
-    inject(root / "gradle.properties", "version = 2.2.0", "version = 0.11.0")
+    inject(root / "gradle.properties", "version = 2.2.0", "version = 0.14.0")
 
     print("Installed YouTube Censor. Run: ./gradlew buildAndroid")
 

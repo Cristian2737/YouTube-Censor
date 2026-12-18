@@ -33,10 +33,25 @@ public class Handler {
 }
 """,
     "android/os/SystemClock.java": "package android.os; public class SystemClock { public static long elapsedRealtime() { return 1000; } }",
+    "android/util/Log.java": "package android.util; public class Log {public static int i(String tag, String text){return 0;}}",
     "android/media/AudioTrack.java": """package android.media;
 public class AudioTrack {
     public static final int PLAYSTATE_PLAYING=3;
     public int state=3; public float volume=1;
+    public int channels=2, rate=48000, format=2, maxWrite=999999;
+    public byte[] output;
+    public int head;
+    public int getPlaybackHeadPosition(){return head;}
+    public int getAudioFormat(){return format;}
+    public int getChannelCount(){return channels;}
+    public int getSampleRate(){return rate;}
+    public int write(java.nio.ByteBuffer b,int size,int mode){
+        int n=Math.min(size,maxWrite);
+        if (n<0) return n;
+        output=new byte[n];
+        b.get(output);
+        return n;
+    }
     public int getPlayState() { return state; }
     public int setVolume(float v) { volume=v; return 0; }
 }
@@ -90,7 +105,9 @@ import org.w3c.dom.*;
 class ProfanityWebCaptions {
     record Result(Document document,String language,String vss,int wordOffsets) {}
     static Result result; static int fetches;
-    Result fetch(String video,String language) { fetches++; return result; }
+    Result fetch(String video,String language,java.util.function.Consumer<Result> deliver) {
+        fetches++; if(result!=null) deliver.accept(result); return result;
+    }
     static int wordOffsets(Document doc) {
         NodeList nodes=doc.getElementsByTagName("s"); int n=0;
         for(int i=0;i<nodes.getLength();i++) if(((Element)nodes.item(i)).hasAttribute("t")) n++;
@@ -122,8 +139,8 @@ def main():
     parser.add_argument("--java-home", type=Path, default=os.environ.get("JAVA_HOME"))
     args = parser.parse_args()
     java_root = args.upstream / "extensions/youtube/src/main/java/app/morphe/extension/youtube/patches"
-    sources = [java_root / name for name in ("ProfanityRules.java", "ProfanitySchedule.java", "ProfanityChannels.java",
-                                            "ProfanityFilterPatch.java", "PlayerVolumePatch.java")]
+    sources = [java_root / name for name in ("ProfanityAlignment.java", "ProfanityRules.java", "ProfanitySchedule.java", "ProfanityChannels.java",
+                                            "ProfanityFilterPatch.java", "ProfanityAudio.java", "ProfanityWordTimings.java", "PlayerVolumePatch.java")]
     sources.append(HERE / "ProfanityRuntimeTest.java")
     executable = lambda name: str(args.java_home / "bin" / (name + (".exe" if os.name == "nt" else ""))) if args.java_home else name
     with tempfile.TemporaryDirectory(prefix="morphe-runtime-test-") as temporary:

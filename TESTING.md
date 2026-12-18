@@ -1,6 +1,24 @@
 # Testing and release limits
 
-## 0.11.0 timing tests
+## 0.14.0 local checks
+
+Run ProfanityAlignmentTest and the web and runtime suites in the release workflow. Include both arrival orders, language changes, a video switch during comparison, a malformed second track and a failed request. Check that speech immediately before and after the recovered slot passes through. Repeat with two words spoken at the same time to document the limits of whole-track muting.
+
+The host comparison on one public pair aligned 3,568 of 3,794 creator words. A controlled experiment changed the spelling of twelve custom test words, one at a time, in a temporary copy of the creator track. Six recovered the original word slot exactly and six were skipped. This measures slot matching on a small test set, not audible censoring accuracy. Three long automatic-only videos produced the same 437 windows as 0.13.3. A phone listening test is still required to assess real playback.
+
+## 0.13.3 local checks
+
+The suite checks first-buffer retry, timeout, active playback and release on completion. It also distinguishes nonverbal captions from speech. The runtime suite exercises read-only mono and stereo buffers with a nonzero start, short writes and two mutes separated by clean audio. It compares every sample at 16, 44.1 and 48 kHz. It also checks that a missing timestamp match, changed buffer, unsupported format or disabled filter passes audio through.
+
+Test both sides of the cut against the original recording. Check real output after a seek and later in a long video. A sample-accurate cut only verifies the application of the supplied timestamps. A separate listening test is necessary to judge where the speech actually starts and ends.
+
+## 0.12.0 local checks
+
+Run the host suites as in the workflow. The Java live check should retrieve a timed public transcript without reading player JavaScript. Verify the filter with CC hidden and visible. Check speech on each side, especially the short word between two targets.
+
+The standard build has an empty timing sheet. For the three long Boyscast episodes used during development, the private test build has a separate timing sheet based on locally measured audio. A changed cue or a different video gets no such correction. The private build results are not evidence of equivalent acoustic accuracy on a new video. Audio was not added to either bundle.
+
+## Earlier 0.11.0 timing tests
 
 Run the host checks in the release workflow on JDK 21 after applying the overlay to a clean upstream checkout. The runtime double checks volume composition, seeks, pauses, speed changes, stalled clocks, timer cancellation, sparse timestamps and a word beyond 93 minutes. Synthetic timing cases include speaker arrows, nonbreaking-space placeholders, multiple formatting spans with a common time, partial matches, clean gaps and consecutive hits. The 41 unchanged ContentAngel fixtures still check all starts. For the 37 trailing-space cases, the expected end now comes from the next spoken timestamp.
 

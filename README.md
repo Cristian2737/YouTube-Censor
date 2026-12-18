@@ -2,23 +2,33 @@
 
 Mute profanity in the Android YouTube app using caption word timing. Runs on your phone, works with automatic and creator captions, and lets you customize words, regular expressions, caption masking, and channel exceptions.
 
-**0.11.0 timing update (alpha).** The filter now accounts for playback speed and handles speaker changes, punctuation and rapid speech more accurately. Your saved word list and channel whitelist still apply. See [testing and limits](TESTING.md).
+**0.14.0 · paired captions.** Where YouTube has both creator and automatic captions in the same language, the filter checks the creator’s wording against individual word times. On compatible players it also uses the audio stream’s timestamps to compensate for early or late captions. The Manager feed supplies published versions. Local imports need a fresh bundle for each update.
 
-**Already using this source?** Refresh YouTube Censor in Morphe Manager, check for version 0.11.0, then repatch a clean, supported YouTube APK with your existing selections and signing key. Enable pre-release patches if the update is hidden. Refreshing the source alone leaves the installed app unchanged.
+## Install a local bundle on Android
 
-## Install on Android
+1. Copy one .mpp file to the phone. In Morphe Manager open **Sources → + → Local** and select it. Use that source for YouTube so that duplicate versions of the same patch are not mixed.
+2. Use a clean, supported YouTube APK and keep your existing package name, signing key and desired patch selection. Include **YouTube Censor**. The compatibility check uses YouTube 21.30.216.
+3. Build and install through Manager. In YouTube open **Settings → Morphe → Player → YouTube Censor → Mute timing**. Enable **Fetch word timing on this device** and **Protect surrounding dialogue**. Leave the five-second audio test off. Restart after changing timing settings.
 
-1. Install [Morphe Manager from its official releases](https://github.com/MorpheApp/morphe-manager/releases/latest). For the tested YouTube version, use Android 10 or later and leave about 1-2 GB free for patching.
-2. Open **[Add YouTube Censor to Morphe](https://morphe.software/add-source?github=Cristian2737/YouTube-Censor&name=YouTube%20Censor&app=com.google.android.youtube)** on your phone and confirm. Alternatively, in Manager choose **Sources > + > Remote** and enter `https://github.com/Cristian2737/YouTube-Censor`. Keep YouTube enabled for this source.
-3. Use **YouTube Censor as the source for YouTube**. This bundle includes the upstream Morphe patches as well as this patch; choose your other desired patches from this bundle too. Do not combine duplicate copies of the same patches from both bundles in one patching job. The official source can still serve other apps.
-4. Select a clean, supported YouTube APK. **21.30.216 is the version tested here.** Obtain it yourself from a source you trust; no YouTube APK is distributed here. In the patch list, select **YouTube Censor** along with the other patches you want, then patch and install. For non-root installation, retain **GmsCore support** and follow [Morphe's installation guide](https://github.com/MorpheApp/morphe-manager/blob/main/docs/patching-simple-mode.md) for the required GmsCore app.
-5. In the patched app, open **Settings > Morphe > Player > YouTube Censor**. Under **Mute timing**, leave **Fetch word timing on this device** enabled. Restart the app after changing settings when prompted. Keep **Advanced settings > Test audio muting (first 5 seconds)** off for normal viewing.
+## How timing works
 
-If the add-source link does not launch Manager, use the manual Remote method above. If your Manager hides alpha releases, enable **Pre-release patches** for this source. If remote import is unavailable, download `youtube-censor.mpp` from [Releases](https://github.com/Cristian2737/YouTube-Censor/releases/tag/v0.11.0) and add it using **Sources > + > Local**; local sources require manual updates.
+The automatic track starts working first. If a creator track is available, a background comparison uses matching phrases to locate the corresponding words. For example, if the speaker says “damn” and the automatic caption says “dam”, the patch looks for two matching words on each side, a single plausible substitution and a distinct time slot. It uses the automatic word’s time. The creator line’s entire duration is never used as a replacement for that slot.
 
-### Timing settings
+The comparison can recover a missed word. It cannot correct an inaccurate word boundary when both captions are wrong. If only automatic captions are available, the same audio timing as in 0.13.3 applies. With diagnostics enabled, a count of mutes from paired captions appears when the comparison adds matches.
 
-Start with **Mute before word** at 150 ms. For automatic word captions the filter allows up to 40 ms of extra lead and up to 80 ms after short words. Lower the buffer if nearby speech is clipped. A zero buffer follows the supplied timestamps without those guards. Sentence-only captions still use estimated timings. Restart YouTube after adjusting settings to reload the schedule.
+On a cold launch the first audio packet can wait for caption timing for up to five seconds. The player retries the untouched packet when timing arrives or the deadline expires. Later videos in the same process do not wait. On slow connections a word can still play before its timing arrives.
+
+With **Protect surrounding dialogue** enabled, the player matches each output buffer to its input presentation time. When the same mono or stereo 16-bit PCM buffer reaches the Android audio output, the filter zeros just the matching samples in a temporary copy. If the player converts the buffer, transcodes the audio or lacks these hooks, playback falls back to the video clock and player volume.
+
+On dense automatic captions the filter compares many word starts with changes in sound level. It needs at least 36 timestamps before it can estimate a shift. Both edges move together. It never applies a different shift halfway through a word. Individual caption errors, early playback before captions load, seeking and overlapping voices can still cause audible misses. A single mute affects every speaker in that instant.
+
+## What changes in dialogue mode
+
+The patch uses individual word timestamps, with no automatic extra lead or tail. A match that only has a position within a sentence stays audible. The caption text can still be masked. Open **Advanced settings → Show filter diagnostics** to check how many words have usable timestamps and how many matches were skipped.
+
+Turn off **Protect surrounding dialogue** to allow approximate timing with padding. The older **Short mutes for sentence-only captions** switch shares this setting, so explicitly check it after updating. The fallback timing controls apply when protection is off.
+
+Automatic captions can be early, late or missing. Muting a mixed soundtrack affects everyone speaking during the same instant. The general bundle uses no recording-specific timing data. The optional private build can refine an existing match from an offline timing sheet only if its video and source boundaries agree. See [Testing](TESTING.md).
 
 ### Updating an existing patched YouTube app
 
@@ -46,14 +56,14 @@ Whitelist changes immediately refresh the censor's audio-mute decision. The main
 ## Features
 
 - Full editable word list, default matching families, optional advanced regex rules and word boundaries.
-- Precise word-timed mutes when YouTube supplies offsets; short estimated mutes or broader fallback for sentence-only captions.
+- Individual word timing by default. An optional fallback estimates positions within a sentence.
 - Optional caption masking: asterisks, replacement text, hidden words or blocks.
 - Channel-page whitelist button and editable channel list; stable IDs with readable labels. The main Enable switch controls all non-whitelisted channels.
 - Word timing fetched directly on Android, including when on-screen captions are hidden. No desktop export, companion server, AI model, subscription or paid API.
 
 ## Limits and privacy
 
-Captions must contain usable timing and text. Missing, inaccurate, already-redacted or inaccessible captions can cause missed words or imperfect timing. Videos without usable captions cannot be filtered. This does not analyze the audio or promise a child-safe video. Ads, live streams and Shorts are not validated by the current release.
+Captions must contain usable timing and text. Missing, inaccurate, already-redacted or inaccessible captions can cause missed words or imperfect timing. Videos without usable captions cannot be filtered. The patch measures changes in audio level. It cannot identify a spoken word by sound, separate simultaneous speakers or guarantee a child-safe video. Ads, live streams and Shorts are not validated by the current release.
 
 The patch requests public video/player configuration and caption data **directly from YouTube**. It adds no analytics or third-party relay. YouTube still receives those requests, and other selected patches retain their own behavior. Diagnostics are optional. See [PRIVACY.md](PRIVACY.md).
 

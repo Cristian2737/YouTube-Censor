@@ -15,110 +15,103 @@ import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Requests the web caption resource on this device. Android's native caption
- * resource can contain only sentences even when the web resource has word times.
- * A current player signature timestamp is necessary for a valid WEB player reply.
- * Nothing here plays media, reads browser cookies, or calls a third-party server.
+ * Fetches public, individual word offsets without loading player JavaScript.
+ * Only an anonymous visitor value from this request's public watch page is
+ * used. No browser profile, account token, or external service is needed.
  */
 final class ProfanityWebCaptions {
     static final String ORIGIN = "https://www.youtube.com";
     private static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    private static final Pattern VERSION = Pattern.compile(
-            "\"INNERTUBE_CLIENT_VERSION\"\\s*:\\s*(\"(?:\\\\.|[^\"\\\\])*\")");
-    private static final Pattern PLAYER = Pattern.compile(
-            "\"(?:jsUrl|PLAYER_JS_URL)\"\\s*:\\s*(\"(?:\\\\.|[^\"\\\\])*\")");
-    private static final Pattern STS = Pattern.compile(
-            "(?:signatureTimestamp|sts)\\s*:\\s*([0-9]{5})\\b");
+    private static final Pattern VISITOR = Pattern.compile(
+            "\"VISITOR_DATA\"\\s*:\\s*(\"(?:\\\\.|[^\"\\\\]){1,4096}\")");
+    private static final String CAPTION_CLIENT = "VISIONOS";
+    private static final String CLIENT_VERSION = "1.02";
     private static final int MAX_BYTES = 4 * 1024 * 1024;
-    private static final long CONFIG_AGE_MS = 6 * 60 * 60 * 1000L;
 
     record Result(Document document, String language, String vss, int wordOffsets) {}
-    private record Config(String version, long timestamp, long loadedAt) {}
     interface Transport {
         byte[] request(String url, String body) throws Exception;
     }
 
     private final Transport transport;
-    private Config config;
 
     ProfanityWebCaptions() { this(ProfanityWebCaptions::request); }
     ProfanityWebCaptions(Transport transport) { this.transport = transport; }
 
-    private static String literal(Matcher match) throws Exception {
-        return new JSONArray("[" + match.group(1) + "]").getString(0);
+    private static String visitorFrom(String page) throws Exception {
+        Matcher match = VISITOR.matcher(page);
+        if (!match.find()) throw new IOException("No anonymous caption session");
+        String id = new JSONArray("[" + match.group(1) + "]").getString(0);
+        if (!id.matches("[a-zA-Z0-9%_.=+/~-]{1,4096}"))
+            throw new IOException("Invalid caption session");
+        return id;
     }
 
-    private Config configuration(String video) throws Exception {
-        if (config != null && System.currentTimeMillis() - config.loadedAt() < CONFIG_AGE_MS)
-            return config;
-        String html = text(transport.request(ORIGIN + "/watch?v=" + video, null));
-        Matcher version = VERSION.matcher(html), player = PLAYER.matcher(html);
-        if (!version.find() || !player.find()) throw new IOException("Player configuration absent");
-        String clientVersion = literal(version);
-        if (!clientVersion.matches("[0-9.]{5,40}")) throw new IOException("Invalid client version");
-        URI playerUri = URI.create(ORIGIN).resolve(literal(player));
-        if (!allowed(playerUri) || !playerUri.getPath().matches(
-                "/s/player/[A-Za-z0-9_-]+/[A-Za-z0-9_./-]+\\.js")
-                || playerUri.getPath().contains("..")) throw new IOException("Invalid player path");
-        Matcher sts = STS.matcher(text(transport.request(playerUri.toString(), null)));
-        if (!sts.find()) throw new IOException("Player timestamp absent");
-        config = new Config(clientVersion, Long.parseLong(sts.group(1)), System.currentTimeMillis());
-        return config;
+    Result fetch(String video, String language) throws Exception {
+        return fetch(video,language,null);
     }
 
-    /** Only small scalar configuration is cached, never player JS or signed URLs. */
-    synchronized Result fetch(String video, String language) throws Exception {
+    // Deliver the primary track immediately. A second download cannot
+    // delay its use or discard it when creator captions are unavailable.
+    Result fetch(String video, String language, Consumer<Result> deliver) throws Exception {
         if (video == null || !video.matches("[A-Za-z0-9_-]{11}"))
             throw new IOException("Invalid video ID");
         String wanted = language == null || language.isEmpty() ? Locale.getDefault().getLanguage() : language;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            Config current = configuration(video);
-            JSONObject client = new JSONObject().put("clientName", "WEB")
-                    .put("clientVersion", current.version()).put("clientScreen", "WATCH")
-                    .put("platform", "DESKTOP").put("hl", "en").put("gl", "US")
-                    .put("utcOffsetMinutes", 0);
-            JSONObject context = new JSONObject().put("client", client)
-                    .put("request", new JSONObject().put("internalExperimentFlags", new JSONArray())
-                            .put("useSsl", true))
-                    .put("user", new JSONObject().put("lockedSafetyMode", false));
-            JSONObject visitor = post("visitor_id", new JSONObject().put("context", context));
-            String visitorId = visitor.getJSONObject("responseContext").getString("visitorData");
-            if (visitorId.isEmpty() || visitorId.length() > 4096) throw new IOException("Visitor unavailable");
-            client.put("visitorData", visitorId);
-            JSONObject response = post("player", new JSONObject().put("context", context)
-                    .put("videoId", video).put("contentCheckOk", true).put("racyCheckOk", true)
-                    .put("playbackContext", new JSONObject().put("contentPlaybackContext",
-                            new JSONObject().put("html5Preference", "HTML5_PREF_WANTS")
-                                    .put("signatureTimestamp", current.timestamp()))));
-            if (!"OK".equals(response.getJSONObject("playabilityStatus").optString("status"))) {
-                config = null; // A player rollout may invalidate the cached timestamp.
-                continue; // At most one fresh-config retry; never an unbounded request loop.
-            }
-            if (!video.equals(response.getJSONObject("videoDetails").optString("videoId")))
-                throw new IOException("Caption video mismatch");
-            JSONObject captions = response.optJSONObject("captions");
-            if (captions == null) return null;
-            JSONObject renderer = captions.optJSONObject("playerCaptionsTracklistRenderer");
-            if (renderer == null) return null;
-            JSONArray tracks = renderer.optJSONArray("captionTracks");
-            JSONObject track = choose(tracks, wanted);
-            if (track == null) return null;
-            URI uri = URI.create(track.getString("baseUrl"));
-            if (!allowed(uri) || !"/api/timedtext".equals(uri.getPath())
-                    || !video.equals(parameter(uri.getRawQuery(), "v")))
-                throw new IOException("Invalid caption resource");
-            String url = withFormat(uri);
-            Document document = CaptionXml.read(transport.request(url, null));
-            if (document == null) return null;
-            return new Result(document, track.optString("languageCode"), track.optString("vssId"),
-                    wordOffsets(document));
+        String visitor = visitorFrom(text(transport.request(ORIGIN + "/watch?v=" + video, null)));
+        JSONObject client = new JSONObject().put("clientName", CAPTION_CLIENT)
+                .put("clientVersion", CLIENT_VERSION).put("visitorData", visitor);
+        JSONObject request = new JSONObject().put("videoId", video)
+                .put("context", new JSONObject().put("client", client));
+        JSONObject response = new JSONObject(text(transport.request(
+                ORIGIN + "/youtubei/v1/player?prettyPrint=false", request.toString())));
+        if (!"OK".equals(response.getJSONObject("playabilityStatus").optString("status"))) return null;
+        if (!video.equals(response.getJSONObject("videoDetails").optString("videoId")))
+            throw new IOException("Caption video mismatch");
+        JSONObject captions = response.optJSONObject("captions");
+        JSONObject renderer = captions == null ? null : captions.optJSONObject("playerCaptionsTracklistRenderer");
+        if (renderer == null) return null;
+        JSONArray tracks = renderer.optJSONArray("captionTracks");
+        JSONObject auto = choose(tracks, wanted, true);
+        JSONObject creator = choose(tracks, wanted, false);
+        if (auto==null && creator==null) return null;
+        Result primary;
+        try { primary=load(video,auto!=null ? auto : creator); }
+        catch (Exception error) {
+            if (auto==null || creator==null) throw error;
+            primary=null;
         }
-        return null;
+        if (primary!=null && deliver!=null) deliver.accept(primary);
+        if (auto!=null && creator!=null && (deliver!=null || primary==null)) {
+            Result other;
+            try { other=load(video,creator); }
+            catch (Exception error) {
+                if (primary==null) throw error;
+                return primary;
+            }
+            if (other!=null && deliver!=null) deliver.accept(other);
+            if (primary==null) primary=other;
+        }
+        return primary;
+    }
+
+    private Result load(String video,JSONObject track) throws Exception {
+        URI uri = URI.create(track.getString("baseUrl"));
+        if (!allowed(uri) || !"/api/timedtext".equals(uri.getPath())
+                || !parameter(uri.getRawQuery(),"tlang").isEmpty()
+                || !video.equals(parameter(uri.getRawQuery(), "v")))
+            throw new IOException("Invalid caption resource");
+        Document document = CaptionXml.read(transport.request(withFormat(uri), null));
+        if (document == null) return null;
+        String code=track.optString("languageCode"), vss=track.optString("vssId");
+        if ("asr".equals(track.optString("kind")) && !vss.startsWith("a.")) vss="a."+code;
+        return new Result(document, code, vss,
+                wordOffsets(document));
     }
 
     static int wordOffsets(Document document) {
@@ -131,12 +124,7 @@ final class ProfanityWebCaptions {
         return offsets;
     }
 
-    private JSONObject post(String endpoint, JSONObject data) throws Exception {
-        return new JSONObject(text(transport.request(ORIGIN + "/youtubei/v1/" + endpoint
-                + "?prettyPrint=false", data.toString())));
-    }
-
-    private static JSONObject choose(JSONArray tracks, String language) throws Exception {
+    private static JSONObject choose(JSONArray tracks, String language, boolean automatic) throws Exception {
         if (tracks == null || tracks.length() > 200) return null;
         JSONObject best = null;
         int bestScore = 0;
@@ -146,7 +134,9 @@ final class ProfanityWebCaptions {
             int score = code.equalsIgnoreCase(language) ? 4
                     : code.split("-")[0].equalsIgnoreCase(language.split("-")[0]) ? 2 : 0;
             if (score == 0) continue; // Do not substitute a different spoken language.
-            if ("asr".equals(track.optString("kind"))) score++;
+            String vss=track.optString("vssId");
+            if (vss.startsWith("t.") || vss.startsWith("ta.") || track.optBoolean("isTranslated",false)) continue;
+            if (automatic!=("asr".equals(track.optString("kind")) || vss.startsWith("a."))) continue;
             if (score > bestScore) { best = track; bestScore = score; }
         }
         return best;
@@ -171,7 +161,7 @@ final class ProfanityWebCaptions {
             if (query.length() > 0) query.append('&');
             query.append(part); // Preserve signed parameter encoding exactly.
         }
-        return ORIGIN + "/api/timedtext?" + query + "&fmt=srv3&xorb=2&xobt=3&xovt=3";
+        return ORIGIN + "/api/timedtext?" + query + "&fmt=srv3";
     }
 
     private static boolean allowed(URI uri) {
@@ -202,7 +192,8 @@ final class ProfanityWebCaptions {
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json");
                 JSONObject client = new JSONObject(body).getJSONObject("context").getJSONObject("client");
-                connection.setRequestProperty("X-YouTube-Client-Name", "1");
+                connection.setRequestProperty("X-YouTube-Client-Name", "101");
+                connection.setRequestProperty("X-Goog-Visitor-Id", client.getString("visitorData"));
                 connection.setRequestProperty("X-YouTube-Client-Version", client.getString("clientVersion"));
                 connection.setFixedLengthStreamingMode(bytes.length);
                 try (var output = connection.getOutputStream()) { output.write(bytes); }

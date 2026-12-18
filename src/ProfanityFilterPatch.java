@@ -67,13 +67,42 @@ public final class ProfanityFilterPatch {
         }
     };
 
-    private record TrackStamp(String video, String vss, String language) {
+    private record TrackStamp(String video, String vss, String language, boolean translated) {
         boolean automatic() { return vss.startsWith("a.") || vss.startsWith("ta."); }
     }
     private record Window(long start, long end) {}
-    private record CaptionData(TrackStamp track, List<Window> windows, int matches, int wordOffsets) {}
+    // Only the current video keeps the compact word lists needed for pairing.
+    // Do not hold XML, URLs or captions for every item in the schedule cache.
+    private record Candidate(TrackStamp stamp, ProfanitySchedule.Scan scan,
+                             ProfanityAlignment.Track words, boolean web, Pattern rules) {}
+    private static Candidate creator,automatic;
+    private static void resetPair() {creator=null;automatic=null;}
+
+    private record CaptionData(TrackStamp track, List<Window> windows, int matches,
+                               int wordOffsets, int words, int timed, int skipped, boolean web, int recovered, ProfanityAudio.Plan plan) {}
 
     private ProfanityFilterPatch() {}
+
+    private static boolean preferCached(CaptionData prior, CaptionData next) {
+        if (prior == null || !sameLanguage(prior.track().language(), next.track().language())) return false;
+        boolean dense = prior.wordOffsets() > 0;
+        if (dense != (next.wordOffsets() > 0)) return dense;
+        if (dense && prior.web() != next.web()) return prior.web();
+        if (prior.wordOffsets() != next.wordOffsets()) return prior.wordOffsets() > next.wordOffsets();
+        if (prior.timed() != next.timed()) return prior.timed() > next.timed();
+        // A repeated preview of the same automatic track must not drop
+        // previously confirmed matches while a new comparison is pending.
+        if (prior.track().equals(next.track()) && prior.recovered()>0 && next.recovered()==0
+                && prior.matches()-prior.recovered()==next.matches()) return true;
+        return prior.matches() > 0 && next.matches() == 0;
+    }
+
+    // Only read atomic setting values from the initial renderer callback.
+    // The main-thread scheduler handles exceptions and track selection.
+    static boolean primeAudio() {
+        return Settings.PROFANITY_FILTER.get() && Settings.PROFANITY_SHORT_ESTIMATES.get()
+                && Settings.PROFANITY_WEB_TIMING.get() && !Settings.PROFANITY_TEST_AUDIO.get();
+    }
 
     /** Channel exceptions use exact channel IDs or names, one per line or comma. */
     private static boolean containsChannel(String entries) {
@@ -134,7 +163,7 @@ public final class ProfanityFilterPatch {
             if (video == null || !VIDEO_ID.matcher(video).matches() || vss == null
                     || vss.isEmpty()) return null;
             String language = track.patch_getLanguageCode();
-            return new TrackStamp(video, vss, language == null ? "" : language);
+            return new TrackStamp(video, vss, language == null ? "" : language, params.containsKey("tlang"));
         } catch (RuntimeException | LinkageError error) {
             Logger.printException(() -> "Profanity caption metadata not available", error);
             return null;
@@ -148,6 +177,9 @@ public final class ProfanityFilterPatch {
         Utils.runOnMainThreadNowOrLater(() -> {
             if (next != null && next.equals(selectedTrack)) return;
             selectedTrack = next;
+            if (next!=null && !next.language().isEmpty() && (
+                    creator!=null && !sameLanguage(creator.stamp().language(),next.language())
+                    || automatic!=null && !sameLanguage(automatic.stamp().language(),next.language()))) resetPair();
             if (next != null && !next.language().isEmpty()) {
                 CaptionData existing = captionCache.get(next.video());
                 if (existing != null && !sameLanguage(existing.track().language(), next.language()))
@@ -166,6 +198,7 @@ public final class ProfanityFilterPatch {
             String video = id == null ? "" : id;
             if (video.equals(currentVideo)) return;
             currentVideo = video;
+            resetPair();
             if (selectedTrack != null && !video.equals(selectedTrack.video())) selectedTrack = null;
             schedule();
             maybeFetchWordTiming();
@@ -205,53 +238,102 @@ public final class ProfanityFilterPatch {
 
     private static void storeCaption(Document document, TrackStamp stamp, boolean webResult) {
         try {
+            boolean protectDialogue = Settings.PROFANITY_SHORT_ESTIMATES.get();
+            Pattern pattern=rules();
+            ProfanityAlignment.Track words = stamp.translated() || stamp.language().isEmpty() || stamp.vss().startsWith("ta.")
+                    || stamp.vss().startsWith("t.") ? null : new ProfanityAlignment.Track();
             ProfanitySchedule.Scan scanned = ProfanitySchedule.scan(
-                    document, rules(), muteBufferMs(), muteDurationMs(),
-                    Settings.PROFANITY_SHORT_ESTIMATES.get(), stamp.automatic());
-            List<Window> extracted = new ArrayList<>();
-            for (ProfanitySchedule.Window w : scanned.windows()) {
-                extracted.add(new Window(w.start(), w.end()));
-            }
-            extracted = Collections.unmodifiableList(extracted);
-            final List<Window> compiledWindows = extracted;
-            // A repeated t=0 at every sentence, blank spans or a handful
-            // of offsets in a long transcript must not block better timing.
-            final int wordOffsets = scanned.timedTransitions() < Math.max(1, scanned.captionCount() / 8)
-                    ? 0 : scanned.timedTransitions();
-            Utils.runOnMainThreadNowOrLater(() -> {
-                if (!isEnabled()) return;
-                if (selectedTrack != null && stamp.video().equals(selectedTrack.video())
-                        && !selectedTrack.language().isEmpty()
-                        && !sameLanguage(stamp.language(), selectedTrack.language())) return;
-                if (webResult && (!Settings.PROFANITY_WEB_TIMING.get()
-                        || !stamp.video().equals(VideoInformation.getVideoId()))) return;
-                // When YouTube happens to provide both tracks, retain the more
-                // accurate automatic caption timing instead of replacing it with
-                // a manual caption transcript or a zero-match preview.
-                CaptionData next = new CaptionData(stamp, compiledWindows, scanned.matchCount(),
-                        wordOffsets);
-                CaptionData prior = captionCache.get(stamp.video());
-                boolean preferPrior = prior != null && (
-                        prior.wordOffsets() > next.wordOffsets()
-                        || prior.wordOffsets() == next.wordOffsets() && (
-                            prior.track().automatic() && !next.track().automatic()
-                            || prior.matches() > 0 && next.matches() == 0));
-                if (!preferPrior) captionCache.put(stamp.video(), next);
-                boolean playingVideo = stamp.video().equals(currentVideo)
-                        || stamp.video().equals(VideoInformation.getVideoId());
-                if (!playingVideo) return;
-                schedule();
-                if (Settings.PROFANITY_DIAGNOSTICS.get()) {
-                    CaptionData active = captionCache.get(stamp.video());
-                    Utils.showToastShort("Filter: " + (active == null ? 0 : active.matches())
-                            + " matches / " + (active == null ? 0 : active.windows().size())
-                            + " windows; scanned " + scanned.captionCount()
-                            + " captions, " + scanned.segmentCount() + " segments");
-                }
-            });
+                    document, pattern, muteBufferMs(), muteDurationMs(),
+                    true, stamp.automatic(), protectDialogue, words);
+            install(stamp,webResult,scanned,protectDialogue,words,pattern,null,null,0);
         } catch (RuntimeException error) {
             Logger.printException(() -> "Profanity caption timing failed", error);
         }
+    }
+
+    private static void pair(Candidate incoming) {
+        boolean asr=incoming.stamp().automatic();
+        if (asr && !incoming.scan().dense()) return;
+        Candidate old=asr?automatic:creator;
+        if(old!=null && old.stamp().video().equals(incoming.stamp().video())
+                && sameLanguage(old.stamp().language(),incoming.stamp().language())
+                && old.rules()==incoming.rules() && (old.words().size()>incoming.words().size()
+                    || (old.words().size()==incoming.words().size() && old.web() && !incoming.web())))return;
+        if(asr)automatic=incoming;
+        else creator=incoming;
+        Candidate a=automatic,c=creator;
+        if(a==null || c==null || !c.words().hasTargets() || a.rules()!=c.rules()
+                || !a.stamp().video().equals(c.stamp().video())
+                || !sameLanguage(a.stamp().language(),c.stamp().language()))return;
+        Utils.runOnBackgroundThread(()->{
+            try {
+                var aligned=ProfanityAlignment.reconcile(c.words(),a.words(),a.scan().windows());
+                if (aligned.added()==0) return;
+                var s=a.scan();
+                var merged=new ProfanitySchedule.Scan(aligned.windows(),s.captionCount(),s.segmentCount(),
+                        s.matchCount()+aligned.added(),s.timedTransitions(),s.words(),s.timedWords(),s.skipped(),s.anchors());
+                install(a.stamp(),a.web()||c.web(),merged,Settings.PROFANITY_SHORT_ESTIMATES.get(),
+                        null,a.rules(),c,a,aligned.added());
+            } catch (RuntimeException error) {
+                Logger.printException(()->"Caption alignment failed",error);
+            }
+        });
+    }
+
+    private static void install(TrackStamp stamp,boolean webResult,ProfanitySchedule.Scan scanned,
+                                boolean protectDialogue,ProfanityAlignment.Track words,Pattern pattern,
+                                Candidate expectedCreator,Candidate expectedAuto,int recovered) {
+        List<Window> extracted = new ArrayList<>();
+        List<ProfanitySchedule.Window> windows = scanned.windows();
+        if (protectDialogue && scanned.dense() && stamp.automatic()
+                && sameLanguage(stamp.language(), "en"))
+            windows = ProfanityWordTimings.aligned(stamp.video(), windows);
+        for (ProfanitySchedule.Window w : windows) {
+            extracted.add(new Window(w.start(), w.end()));
+        }
+        extracted = Collections.unmodifiableList(extracted);
+        final List<Window> compiledWindows = extracted;
+        final ProfanityAudio.Plan plan = protectDialogue && !windows.isEmpty()
+                ? new ProfanityAudio.Plan(windows, scanned.dense() ? scanned.anchors()
+                    : new long[0], scanned.windows()) : null;
+        // A repeated t=0 at every sentence, blank spans or a handful
+        // of offsets in a long transcript must not block better timing.
+        final int wordOffsets = scanned.dense() ? scanned.timedTransitions() : 0;
+        Utils.runOnMainThreadNowOrLater(() -> {
+            if (!isEnabled() || rules()!=pattern || protectDialogue!=Settings.PROFANITY_SHORT_ESTIMATES.get()) return;
+            if (recovered>0 && (creator!=expectedCreator || automatic!=expectedAuto
+                    || !stamp.video().equals(VideoInformation.getVideoId())))return;
+            if (selectedTrack != null && stamp.video().equals(selectedTrack.video())
+                    && !selectedTrack.language().isEmpty()
+                    && !sameLanguage(stamp.language(), selectedTrack.language())) return;
+            if (webResult && (!Settings.PROFANITY_WEB_TIMING.get()
+                    || !stamp.video().equals(VideoInformation.getVideoId()))) return;
+            // When YouTube happens to provide both tracks, retain the more
+            // accurate automatic caption timing instead of replacing it with
+            // a manual caption transcript or a zero-match preview.
+            CaptionData next = new CaptionData(stamp, compiledWindows, scanned.matchCount(),
+                    wordOffsets, scanned.words(), scanned.timedWords(), scanned.skipped(), webResult, recovered, plan);
+            CaptionData prior = captionCache.get(stamp.video());
+            // Dense full tracks supersede previews, formatting-only
+            // segments and approximate native caption lines.
+            boolean preferPrior = preferCached(prior, next);
+            if (words!=null && words.viable() && stamp.video().equals(VideoInformation.getVideoId()))
+                pair(new Candidate(stamp,scanned,words,webResult,pattern));
+            if (!preferPrior) captionCache.put(stamp.video(), next);
+            boolean playingVideo = stamp.video().equals(currentVideo)
+                    || stamp.video().equals(VideoInformation.getVideoId());
+            if (!playingVideo) return;
+            schedule();
+            if (Settings.PROFANITY_DIAGNOSTICS.get()) {
+                CaptionData active = captionCache.get(stamp.video());
+                if (active != null && !preferPrior)
+                    Utils.showToastShort("Filter " + (active.web() ? "online" : "player")
+                            + " · " + active.timed() + "/" + active.words() + " timed words"
+                            + " · " + active.windows().size() + " mutes"
+                            + " · " + active.skipped() + " uncertain matches skipped"
+                            + (recovered>0 ? " · "+recovered+" from paired captions" : ""));
+            }
+        });
     }
 
     private static boolean sameLanguage(String first, String second) {
@@ -269,27 +351,37 @@ public final class ProfanityFilterPatch {
         String language = selectedTrack != null && video.equals(selectedTrack.video())
                 ? selectedTrack.language() : java.util.Locale.getDefault().getLanguage();
         CaptionData prior = captionCache.get(video);
-        if (prior != null && prior.wordOffsets() > 0
+        if (prior != null && prior.wordOffsets() > 0 && prior.web()
                 && sameLanguage(prior.track().language(), language)) return;
         String key = video + ":" + language;
-        Long attempted = webAttempts.get(key);
+        Long nextAttempt = webAttempts.get(key);
         long now = android.os.SystemClock.elapsedRealtime();
-        if (attempted != null && now - attempted < 300000) return;
-        webAttempts.put(key, now);
+        if (nextAttempt != null && now < nextAttempt) return;
+        // A single transient failure should not disable the first five minutes.
+        boolean firstAttempt = nextAttempt == null;
+        webAttempts.put(key, now + 300000);
         webFetchRunning = true;
         Utils.runOnBackgroundThread(() -> {
+            boolean transientFailure = false;
             try {
-                ProfanityWebCaptions.Result result = webCaptions.fetch(video, language);
-                if (result != null) storeCaption(result.document(),
-                        new TrackStamp(video, result.vss(), result.language()), true);
+                webCaptions.fetch(video,language,result -> storeCaption(result.document(),
+                        new TrackStamp(video, result.vss(), result.language(), false), true));
             }
             catch (Exception ignored) {
-                // Network errors can include signed URLs. Never put those in logs.
+                transientFailure = true;
+                // Never expose a signed URL in a log message or a toast.
             }
+            boolean failed = transientFailure;
             Utils.runOnMainThreadNowOrLater(() -> {
+                if (video.equals(VideoInformation.getVideoId())) ProfanityAudio.finished();
                 webFetchRunning = false;
+                if (failed && firstAttempt)
+                    webAttempts.put(key, android.os.SystemClock.elapsedRealtime() + 15000);
+                if (failed && Settings.PROFANITY_DIAGNOSTICS.get() && isEnabled()
+                        && video.equals(VideoInformation.getVideoId()))
+                    Utils.showToastShort("Word timing unavailable. Using available player captions.");
                 // Follow only the latest video, without queueing skipped videos.
-                if (!video.equals(VideoInformation.getVideoId())) maybeFetchWordTiming();
+                maybeFetchWordTiming();
             });
         });
     }
@@ -360,18 +452,29 @@ public final class ProfanityFilterPatch {
             tickScheduled = false;
         }
         String video = VideoInformation.getVideoId();
-        if (!isEnabled() || video == null || video.isEmpty() || !PlayerVolumePatch.isAudioPlaying()) {
+        if (!isEnabled() || video == null || video.isEmpty()) {
+            if (video!=null && !video.isEmpty() && !isEnabled()) ProfanityAudio.finished();
+            ProfanityAudio.use(null,0);
             PlayerVolumePatch.setProfanityMuted(false);
             return;
         }
         CaptionData data = captionCache.get(video);
         boolean testing = Settings.PROFANITY_TEST_AUDIO.get();
+        if (testing || (data!=null && data.windows().isEmpty() && data.wordOffsets()>0))
+            ProfanityAudio.finished();
         if (!testing && (data == null || data.windows().isEmpty())) {
+            ProfanityAudio.use(null,0);
             PlayerVolumePatch.setProfanityMuted(false);
             return;
         }
         long time = VideoInformation.getVideoTime();
         if (time < 0) {
+            ProfanityAudio.use(testing || data==null ? null : data.plan(),0);
+            PlayerVolumePatch.setProfanityMuted(false);
+            return;
+        }
+        boolean pcm = ProfanityAudio.use(testing || data==null ? null : data.plan(),time);
+        if (!PlayerVolumePatch.isAudioPlaying()) {
             PlayerVolumePatch.setProfanityMuted(false);
             return;
         }
@@ -395,7 +498,7 @@ public final class ProfanityFilterPatch {
         }
         Window next = windows.get(low);
         boolean inside = time >= next.start();
-        applyUntil(inside, (inside ? next.end() : next.start()) - time);
+        applyUntil(inside && !pcm, (inside ? next.end() : next.start()) - time);
     }
 
     private static void applyUntil(boolean mute, long remainingMs) {

@@ -2,6 +2,12 @@
 package app.morphe.patches.youtube.video.profanity
 
 import app.morphe.patcher.patch.patch
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
+import app.morphe.patches.youtube.video.volume.AudioSinkSetVolumeFingerprint
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import app.morphe.patches.shared.misc.settings.preference.PreferenceScreenPreference
 import app.morphe.patches.shared.misc.settings.preference.ListPreference
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
@@ -42,6 +48,37 @@ val profanityFilterPatch = patch(
     )
     compatibleWith(COMPATIBILITY_YOUTUBE)
     execute {
+        // Only the media sink linked to Morphe's existing volume hook. Keep
+        // the volume scheduler on builds without this exact input/output pair.
+        val sink = AudioSinkSetVolumeFingerprint.classDef.methods
+        val input = sink.singleOrNull {
+            it.returnType == "Z" && it.parameterTypes.map { t -> t.toString() } ==
+                listOf("Ljava/nio/ByteBuffer;", "J", "I") && it.implementation != null &&
+                (it.accessFlags and 8) == 0
+        }
+        val writes = sink.flatMap { method ->
+            method.implementation?.instructions?.mapIndexedNotNull { index, insn ->
+                if (insn.opcode == Opcode.INVOKE_VIRTUAL && insn is FiveRegisterInstruction &&
+                    (insn as? ReferenceInstruction)?.reference.toString() ==
+                    "Landroid/media/AudioTrack;->write(Ljava/nio/ByteBuffer;II)I")
+                    Triple(method, index, insn) else null
+            } ?: emptyList()
+        }
+        if (input != null && input.implementation!!.registerCount > 5 && writes.size == 1) {
+            val (output, index, call) = writes.single()
+            val pcm = "Lapp/morphe/extension/youtube/patches/ProfanityAudio;"
+            output.replaceInstruction(index, "invoke-static { v${call.registerC}, v${call.registerD}, v${call.registerE}, v${call.registerF} }, $pcm->write(Landroid/media/AudioTrack;Ljava/nio/ByteBuffer;II)I")
+            // Return false before the sink queues an unfiltered first
+            // packet. The renderer retains it for the next nonblocking call.
+            input.addInstructions(0, """
+                invoke-static/range { p1 .. p3 }, $pcm->accept(Ljava/nio/ByteBuffer;J)Z
+                move-result v0
+                if-nez v0, :ytc_ready
+                return v0
+                :ytc_ready
+                nop
+            """)
+        }
         copyResources("profanity", ResourceGroup("drawable",
             "morphe_censor_channel_add.xml", "morphe_censor_channel_allowed.xml"))
         PreferenceScreen.PLAYER.addPreferences(

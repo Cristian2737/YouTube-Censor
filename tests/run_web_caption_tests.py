@@ -35,7 +35,7 @@ def main():
         caption_xml = args.upstream / "extensions/youtube/src/main/java/app/morphe/extension/youtube/patches/CaptionXml.java"
         subprocess.run([executable("javac"), "-encoding", "UTF-8", "-cp", str(args.json_jar),
                         "-d", str(root), str(src / "ProfanityWebCaptions.java"), str(src / "ProfanityRules.java"),
-                        str(src / "ProfanitySchedule.java"), str(caption_xml), str(logger),
+                        str(src / "ProfanitySchedule.java"), str(src / "ProfanityAlignment.java"), str(caption_xml), str(logger),
                         str(HERE / "ProfanityWebCaptionsTest.java")], check=True)
         command = [executable("java"), "-cp", str(root) + os.pathsep + str(args.json_jar),
                    "app.morphe.extension.youtube.patches.ProfanityWebCaptionsTest"]

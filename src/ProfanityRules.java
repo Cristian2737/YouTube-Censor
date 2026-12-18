@@ -45,8 +45,8 @@ final class ProfanityRules {
             words.put("jesus", Pattern.quote("Jesus"));
             words.put("christ", Pattern.quote("Christ"));
             words.put("god", Pattern.quote("God"));
-            words.put("jesus christ", "Jesus\\s+(?:\\p{L}+\\s+)?Christ");
-            words.put("oh my god", "oh\\s+my\\s+(?:\\p{L}+\\s+)?God");
+            words.put("jesus christ", "Jesus\\s+Christ");
+            words.put("oh my god", "oh\\s+my\\s+God");
         }
         return words;
     }

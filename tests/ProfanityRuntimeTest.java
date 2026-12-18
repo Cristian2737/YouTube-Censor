@@ -26,6 +26,11 @@ public final class ProfanityRuntimeTest {
         public String patch_getVssId() { return "a.en"; }
         public String patch_getLanguageCode() { return "en"; }
     }
+    private record Creator(String video,String language) implements AutoTranslateCaptionsPatch.CaptionTrackInterface {
+        public String patch_getUrl(){return "https://www.youtube.com/api/timedtext?v="+video;}
+        public String patch_getVssId(){return "."+language;}
+        public String patch_getLanguageCode(){return language;}
+    }
     private static void capture(String video) throws Exception {
         ProfanityFilterPatch.setParsedTrack(new Track(video));
         var parser = DocumentBuilderFactory.newInstance().newDocumentBuilder();
@@ -34,6 +39,21 @@ public final class ProfanityRuntimeTest {
             + "<s t=\"500\">shit </s><s t=\"900\">okay</s></p></body></timedtext>"))));
     }
     public static void main(String[] args) throws Exception {
+        var coldAudio=java.nio.ByteBuffer.wrap(new byte[256]);
+        if(ProfanityAudio.accept(coldAudio,163000000) || coldAudio.position()!=0)
+            throw new AssertionError("early packet consumed");
+        checks++;
+        if(!ProfanityAudio.waitForFirst(5999,true) || ProfanityAudio.waitForFirst(6000,true))
+            throw new AssertionError("initial caption deadline");
+        checks++;
+        if(!ProfanityAudio.accept(coldAudio,163000000) || coldAudio.position()!=0)
+            throw new AssertionError("renderer retry was not released");
+        checks++;
+        if(ProfanityAudio.waitForFirst(7000,true)) throw new AssertionError("later playback held");
+        checks++;
+
+        // Exercise the optional estimate/padding mode first.
+        Settings.PROFANITY_SHORT_ESTIMATES.save(false);
         PlayerVolumePatch.getAudioMultiplier(.42f);
         PlayerVolumePatch.setAudioTrack(track);
         ProfanityFilterPatch.onVideoId(VideoInformation.video);
@@ -211,6 +231,123 @@ public final class ProfanityRuntimeTest {
         checks++; if (background.size()!=1) throw new AssertionError("zero offsets cannot block timing fetch");
         background.remove(0).run();
         at(1500); volume(0,"real timing replaces duplicate zero offsets");
+        Settings.PROFANITY_WEB_TIMING.save(false);
+        Settings.PROFANITY_SHORT_ESTIMATES.save(true);
+        VideoInformation.video="dialogue123";
+        ProfanityFilterPatch.onVideoId(VideoInformation.video);
+        ProfanityFilterPatch.setParsedTrack(new Track(VideoInformation.video));
+        ProfanityFilterPatch.captureCaptionDocument(parser.parse(new InputSource(new StringReader(
+            "<timedtext><body><p t=\"1000\" d=\"2000\">well shit okay</p></body></timedtext>"))));
+        at(1860); volume(.42f,"no blind mute in a whole line");
+        capture(VideoInformation.video);
+        at(1499); volume(.42f,"preserve preceding word");
+        at(1500); volume(0,"mute the exact word");
+        at(1899); volume(0,"no early release");
+        at(1900); volume(.42f,"first millisecond of following word restored");
+        var original = new ProfanitySchedule.Window(2000,2340);
+        var following = new ProfanitySchedule.Window(2400,2630);
+        var rows = ProfanityWordTimings.parse(new String[]{
+            "abcdefghijk,2000,2340,1970,2310","abcdefghijk,2400,2630,2200,2850",
+            "abcdefghijk,2450,2750,100,3000","malformed"});
+        var changed = ProfanityWordTimings.apply(rows.get("abcdefghijk"),java.util.List.of(original,following));
+        checks++;
+        if (!changed.equals(java.util.List.of(new ProfanitySchedule.Window(1970,2310),following)))
+            throw new AssertionError("local timing must not swallow intervening speech");
+        checks++;
+        if (!ProfanityWordTimings.apply(rows.get("abcdefghijk"),java.util.List.of(following, new ProfanitySchedule.Window(3000,3300)))
+                .get(1).equals(new ProfanitySchedule.Window(3000,3300))) throw new AssertionError("unknown timing changed");
+        // Send a non-zero-position, read-only decoder buffer through the real
+        // write hook in partial writes. Compare every byte on both channels.
+        for (int rate : new int[]{16000,44100,48000}) {
+            for (int channels : new int[]{1,2}) {
+                var sink = new android.media.AudioTrack();
+                sink.rate=rate; sink.channels=channels; sink.maxWrite=59*channels*2;
+                var plan = new ProfanityAudio.Plan(java.util.List.of(
+                    new ProfanitySchedule.Window(1012,1021),
+                    new ProfanitySchedule.Window(1027,1032)), new long[0]);
+                ProfanityAudio.use(plan,1000);
+                byte[] pcmSource=new byte[8+rate/20*2*channels];
+                java.util.Arrays.fill(pcmSource,(byte)57);
+                var pcm=java.nio.ByteBuffer.wrap(pcmSource).asReadOnlyBuffer();
+                pcm.position(8);
+                do {
+                    int oldPos=pcm.position();
+                    ProfanityAudio.input(pcm,1000001000000L);
+                    int result=ProfanityAudio.write(sink,pcm,pcm.remaining(),1);
+                    if (pcm.position()!=oldPos+result) throw new AssertionError("short write");
+                    for(int j=0;j<result;j++) {
+                        int frame=(oldPos+j-8)/(2*channels);
+                        long at=frame*1000L/rate;
+                        int expected=(at>=12 && at<21 || at>=27 && at<32) ? 0 : 57;
+                        if (sink.output[j]!=expected || pcmSource[oldPos+j]!=57)
+                            throw new AssertionError("bad sample at "+frame+" rate "+rate);
+                    }
+                } while(pcm.hasRemaining());
+                if(!ProfanityAudio.use(plan,1010)) throw new AssertionError("PCM unrecognized");
+                checks++;
+                for(int type:new int[]{1,2,3,4}) {
+                    var a=java.nio.ByteBuffer.wrap(pcmSource);
+                    ProfanityAudio.input(a,type==1 ? 20000000 : 1012000);
+                    sink.format=type==2 ? 4 : 2;
+                    if (type==3) a=a.duplicate();
+                    if (type==4) ProfanityAudio.use(null,0);
+                    ProfanityAudio.write(sink,a,a.remaining(),1);
+                    for(byte v:sink.output) if(v!=57) throw new AssertionError("unsupported buffer edited");
+                    checks++;
+                }
+            }
+        }
+        ProfanityAudio.use(null,0);
+        var fixed=new ProfanityAudio.Plan(java.util.List.of(
+                new ProfanitySchedule.Window(1200,1300),new ProfanitySchedule.Window(1800,1900)),
+                new long[0],java.util.List.of(new ProfanitySchedule.Window(1150,1250),
+                new ProfanitySchedule.Window(1800,1900)));
+        fixed.shift=35;
+        ProfanityAudio.use(fixed,1000);
+        var outTrack=new android.media.AudioTrack();
+        outTrack.rate=16000;outTrack.channels=1;
+        byte[] inputBytes=new byte[32000];
+        java.util.Arrays.fill(inputBytes,(byte)77);
+        var inputBuffer=java.nio.ByteBuffer.wrap(inputBytes);
+        ProfanityAudio.input(inputBuffer,1000000);
+        ProfanityAudio.write(outTrack,inputBuffer,inputBytes.length,1);
+        for (int i=0;i<inputBytes.length;i++){
+            int ms=i/32;
+            boolean silent=ms>=200 && ms<300 || ms>=835 && ms<935;
+            if(outTrack.output[i]!=(silent?0:77)) throw new AssertionError("per-cut shift at "+ms);
+        }
+        checks++;
+        ProfanityAudio.use(null,0);
+        // Native track arrival in either order, stale workers and language fences.
+        Settings.PROFANITY_WEB_TIMING.save(false);
+        Settings.PROFANITY_SHORT_ESTIMATES.save(true);
+        var manual=parser.parse(new InputSource(new StringReader(
+                "<timedtext><body><p t='8000' d='2000'>we will take the damn train home later now</p></body></timedtext>")));
+        var asr=parser.parse(new InputSource(new StringReader(
+                "<timedtext><body><p t='1000' d='1800'><s>we</s><s t='200'> will</s>"
+                +"<s t='400'> take</s><s t='600'> the</s><s t='800'> dam</s>"
+                +"<s t='1000'> train</s><s t='1200'> home</s><s t='1400'> later</s><s t='1600'> now</s></p></body></timedtext>")));
+        for(int flight=0;flight<4;flight++){
+            background.clear();
+            String id="testpaired"+flight;
+            VideoInformation.video=id;ProfanityFilterPatch.onVideoId(id);
+            for(int step=0;step<2;step++) {
+                boolean automatic=(flight+step)%2==0;
+                ProfanityFilterPatch.setParsedTrack(automatic?new Track(id):new Creator(id,flight==2?"fr":"en"));
+                ProfanityFilterPatch.captureCaptionDocument(automatic?asr:manual);
+            }
+            if(flight==3){
+                VideoInformation.video="movedaway12";
+                ProfanityFilterPatch.onVideoId(VideoInformation.video);
+            }
+            if(background.size()!=(flight==2?0:1))throw new AssertionError("unexpected alignment workers "+flight+" "+background.size());
+            checks++;
+            while(!background.isEmpty())background.remove(0).run();
+            at(1799);volume(.42f,"before recovered substitution");
+            at(1800);volume(flight<2?0:.42f,"paired timing with video and language guard "+flight);
+            at(2000);volume(.42f,"next word survives paired timing");
+            at(8900);volume(.42f,"never mute at uncorrected creator time");
+        }
         System.out.println("PASS: " + checks + " runtime lifecycle and volume checks (host doubles, not a device test)");
     }
 }
