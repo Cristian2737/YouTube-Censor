@@ -16,7 +16,21 @@ STUBS = {
 public class Looper { public static Looper getMainLooper() { return new Looper(); } }
 """,
     "android/os/Handler.java": """package android.os;
-public class Handler { public Handler(Looper l) {} public boolean postDelayed(Runnable r, long ms) { return true; } }
+public class Handler {
+    public static Runnable pending;
+    public static long delay;
+    public Handler(Looper l) {}
+    public void removeCallbacks(Runnable r) { if (r == pending) pending=null; }
+    public boolean postDelayed(Runnable r, long ms) {
+        if (pending != null || ms <= 0) throw new AssertionError("duplicate or immediate timer");
+        pending = r; delay = ms; return true;
+    }
+    public static void fire() {
+        Runnable r=pending;
+        if (r==null) throw new AssertionError("missing timer");
+        pending=null; r.run();
+    }
+}
 """,
     "android/os/SystemClock.java": "package android.os; public class SystemClock { public static long elapsedRealtime() { return 1000; } }",
     "android/media/AudioTrack.java": """package android.media;
@@ -63,7 +77,8 @@ public class Settings {
 """,
     "app/morphe/extension/youtube/patches/VideoInformation.java": """package app.morphe.extension.youtube.patches;
 public class VideoInformation {
-    static String video="abcdefghijk"; static long time;
+    static String video="abcdefghijk"; static long time; static float speed=1;
+    public static float getPlaybackSpeed() { return speed; }
     public static String getVideoId() { return video; }
     public static long getVideoTime() { return time; }
     public static String getChannelId() { return "channel-1"; }

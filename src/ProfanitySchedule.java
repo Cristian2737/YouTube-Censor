@@ -22,11 +22,12 @@ final class ProfanitySchedule {
     private static final int MAX_TEXT_CHARS = 500000;
     private static final int MAX_MATCHES = 20000;
     private static final long MAX_PHRASE_GAP_MS = 3000;
-    private static final long MERGE_GAP_MS = 150;
-    private static final Pattern CAPTION_WORD = Pattern.compile("\\[[\\s\\p{Z}]*_+[\\s\\p{Z}]*\\]|[^\\s\\p{Z}]+");
+    // Speaker arrows, quotation marks and punctuation are not separate words.
+    private static final Pattern CAPTION_WORD = Pattern.compile(
+            "\\[[\\s\\p{Z}]*_+[\\s\\p{Z}]*\\]|[\\p{L}\\p{N}_][^\\s\\p{Z}]*");
 
     record Window(long start, long end) {}
-    record Scan(List<Window> windows, int captionCount, int segmentCount, int matchCount) {}
+    record Scan(List<Window> windows, int captionCount, int segmentCount, int matchCount, int timedTransitions) {}
     private record Piece(int charStart, int charEnd, long timeStart, long timeEnd,
                          boolean approximate, boolean anchoredWord) {}
 
@@ -50,6 +51,18 @@ final class ProfanitySchedule {
     private static boolean singleWord(String text) {
         Matcher tokens = CAPTION_WORD.matcher(text);
         return tokens.find() && !tokens.find();
+    }
+
+    // Test only the unmatched prefix or suffix. Whitespace, quotes and
+    // punctuation in a timestamped word cost no speech time. A deliberately
+    // partial match inside a word still uses character interpolation.
+    private static boolean decoration(CharSequence text, int begin, int end) {
+        for (int i = begin; i < end;) {
+            int c = Character.codePointAt(text, i);
+            if (Character.isLetterOrDigit(c) || c == '_') return false;
+            i += Character.charCount(c);
+        }
+        return true;
     }
 
     private static long nextLineAfter(long[] starts, long time, long fallback) {
@@ -89,8 +102,7 @@ final class ProfanitySchedule {
 
     /** Estimate the speech location inside an entire subtitle line if word times are absent. */
     private static long approximateStart(Piece p, int character, boolean shortEstimates) {
-        if (!p.approximate() || (shortEstimates && !p.anchoredWord())) return characterTime(p, character);
-        if (p.anchoredWord()) return p.timeStart();
+        if (!p.approximate() || shortEstimates || p.anchoredWord()) return characterTime(p, character);
         long span = Math.max(1, p.timeEnd() - p.timeStart());
         double ratio = (double) (character - p.charStart()) /
                 Math.max(1, p.charEnd() - p.charStart());
@@ -100,8 +112,7 @@ final class ProfanitySchedule {
     }
 
     private static long approximateEnd(Piece p, int character, boolean shortEstimates) {
-        if (!p.approximate() || (shortEstimates && !p.anchoredWord())) return characterTime(p, character);
-        if (p.anchoredWord()) return p.timeEnd();
+        if (!p.approximate() || shortEstimates || p.anchoredWord()) return characterTime(p, character);
         long span = Math.max(1, p.timeEnd() - p.timeStart());
         double ratio = (double) (character - p.charStart()) /
                 Math.max(1, p.charEnd() - p.charStart());
@@ -119,15 +130,20 @@ final class ProfanitySchedule {
      * They are not measured speech boundaries and may miss misaligned speech. */
     static Scan scan(Document document, Pattern words, long beforeMs, long fallbackDurationMs,
                      boolean shortEstimates) {
+        return scan(document, words, beforeMs, fallbackDurationMs, shortEstimates, false);
+    }
+
+    static Scan scan(Document document, Pattern words, long beforeMs, long fallbackDurationMs,
+                     boolean shortEstimates, boolean automatic) {
         if (document == null || words == null) {
-            return new Scan(Collections.emptyList(), 0, 0, 0);
+            return new Scan(Collections.emptyList(), 0, 0, 0, 0);
         }
         beforeMs = Math.max(0, Math.min(500, beforeMs));
         fallbackDurationMs = Math.max(100, Math.min(5000, fallbackDurationMs));
 
         NodeList captions = document.getElementsByTagName("p");
         if (captions.getLength() > MAX_CAPTIONS) {
-            return new Scan(Collections.emptyList(), 0, 0, 0);
+            return new Scan(Collections.emptyList(), 0, 0, 0, 0);
         }
         // Rolling captions remain visible after the next line starts. Their
         // display duration must not be treated as the last word's speech duration.
@@ -140,7 +156,7 @@ final class ProfanitySchedule {
         long[] lineStarts = starts.stream().mapToLong(Long::longValue).sorted().distinct().toArray();
         StringBuilder fullText = new StringBuilder();
         ArrayList<Piece> pieces = new ArrayList<>();
-        int parsedCaptions = 0, parsedSegments = 0;
+        int parsedCaptions = 0, parsedSegments = 0, timedTransitions = 0;
         long previousEnd = -1;
         for (int k = 0; k < captions.getLength(); k++) {
             if (!(captions.item(k) instanceof Element paragraph)) continue;
@@ -162,36 +178,35 @@ final class ProfanitySchedule {
                 append(fullText, pieces, text,
                         start, nextLineAfter(lineStarts, start, limit), true, true);
             } else {
-                long lastOffset = 0;
-                boolean firstWord = true;
-                for (int n = 0; n < children.size(); n++) {
-                    Element segment = children.get(n);
-                    String segmentText = segment.getTextContent();
-                    long offset = numeric(segment, "t", lastOffset);
-                    if (offset < 0 || offset >= duration) continue;
-                    lastOffset = offset;
-                    boolean anchored = segment.hasAttribute("t") || firstWord;
-                    long wordStart = start + offset, nextOffset = -1;
-                    for (int following = n + 1; following < children.size(); following++) {
-                        Element next = children.get(following);
-                        // Whitespace-only segments should not end a spoken word.
-                        if (next.getTextContent().strip().isEmpty()) continue;
-                        nextOffset = numeric(next, "t", -1);
-                        break;
+                // Coalesce formatting fragments with missing, equal or out-of-order
+                // offsets. Split only at the next strictly later spoken anchor.
+                StringBuilder group = new StringBuilder();
+                long offset = 0;
+                boolean haveSpeech = false;
+                for (Element segment : children) {
+                    String part = segment.getTextContent();
+                    long next = numeric(segment, "t", -1);
+                    if (next >= duration) continue;
+                    boolean speech = !part.isBlank();
+                    if (speech && next > offset) {
+                        if (haveSpeech) {
+                            append(fullText, pieces, group.toString(), start + offset,
+                                    start + next, false, true);
+                            timedTransitions++;
+                            group.setLength(0);
+                        }
+                        offset = next;
                     }
-                    boolean nextTimed = anchored && nextOffset > offset && nextOffset <= duration;
-                    long stop = nextTimed ? start + nextOffset
-                            : nextLineAfter(lineStarts, wordStart,
-                                    wordStart + Math.min(end - wordStart, fallbackDurationMs));
-                    stop = Math.max(wordStart + 1, stop);
-                    // A following timestamp bounds the segment even if its text
-                    // contains several words. Do not expand it by sentence margins.
-                    append(fullText, pieces, segmentText, wordStart, stop, !nextTimed, anchored);
-                    if (!segmentText.isBlank()) firstWord = false;
+                    group.append(part);
+                    haveSpeech |= speech;
                 }
+                long wordStart = start + offset;
+                long stop = nextLineAfter(lineStarts, wordStart,
+                        wordStart + Math.min(end - wordStart, fallbackDurationMs));
+                append(fullText, pieces, group.toString(), wordStart, stop, true, true);
             }
             if (fullText.length() > MAX_TEXT_CHARS) {
-                return new Scan(Collections.emptyList(), parsedCaptions, parsedSegments, 0);
+                return new Scan(Collections.emptyList(), parsedCaptions, parsedSegments, 0, 0);
             }
         }
 
@@ -205,22 +220,41 @@ final class ProfanitySchedule {
             if (first == null || last == null
                     || last.timeStart() < first.timeStart()
                     || last.timeStart() - first.timeEnd() > MAX_PHRASE_GAP_MS) continue;
-            long from = Math.max(0, approximateStart(first, match.start(), shortEstimates) - beforeMs);
-            long to = approximateEnd(last, match.end(), shortEstimates);
+            boolean wholeStart = first.anchoredWord()
+                    && decoration(fullText, first.charStart(), match.start());
+            boolean wholeEnd = last.anchoredWord()
+                    && decoration(fullText, match.end(), last.charEnd());
+            long start = wholeStart ? first.timeStart()
+                    : approximateStart(first, match.start(), shortEstimates);
+            long to = wholeEnd ? last.timeEnd() : approximateEnd(last, match.end(), shortEstimates);
+            // A single global offset cannot correct both early and late
+            // automatic captions. Allow one 40 ms ASR step before the normal
+            // lead, plus a short tail that tapers to zero across long gaps.
+            // A zero buffer disables both guards. Never expand a partial
+            // regex, sentence estimate or manual caption this way.
+            long guard = automatic && wholeStart && wholeEnd ? Math.min(80, beforeMs / 2) : 0;
+            long from = Math.max(0, start - Math.min(500, beforeMs + Math.min(40, guard)));
+            long tail = Math.min(guard, Math.max(0, (560 - (to - last.timeStart())) / 2));
+            if (tail > 0 && to <= Long.MAX_VALUE - tail) {
+                Piece following = locate(pieces, last.charEnd());
+                if (following != null && following.timeStart() == to)
+                    tail = Math.min(tail, (following.timeEnd() - to) / 2);
+                to += tail;
+            }
             if (to <= from) to = from + 100;
             if (to - from > 15000) to = from + 15000;
             found.add(new Window(from, to));
             matchCount++;
         }
         if (found.isEmpty()) {
-            return new Scan(Collections.emptyList(), parsedCaptions, parsedSegments, matchCount);
+            return new Scan(Collections.emptyList(), parsedCaptions, parsedSegments, matchCount, timedTransitions);
         }
         found.sort(Comparator.comparingLong(Window::start));
         ArrayList<Window> merged = new ArrayList<>();
         Window previous = found.get(0);
         for (int j = 1; j < found.size(); j++) {
             Window current = found.get(j);
-            if (current.start() <= previous.end() + MERGE_GAP_MS) {
+            if (current.start() <= previous.end()) {
                 previous = new Window(previous.start(),
                         Math.max(previous.end(), current.end()));
             } else {
@@ -230,6 +264,6 @@ final class ProfanitySchedule {
         }
         merged.add(previous);
         return new Scan(Collections.unmodifiableList(merged),
-                parsedCaptions, parsedSegments, matchCount);
+                parsedCaptions, parsedSegments, matchCount, timedTransitions);
     }
 }

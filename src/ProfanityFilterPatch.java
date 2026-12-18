@@ -7,13 +7,10 @@ import android.os.Looper;
 import androidx.annotation.Nullable;
 
 import org.w3c.dom.Document;
-import org.w3c.dom.Element;
-import org.w3c.dom.NodeList;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -32,7 +29,11 @@ import app.morphe.extension.youtube.settings.Settings;
 @SuppressWarnings("unused")
 public final class ProfanityFilterPatch {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final long TICK_MS = 35;
+    private static final Pattern VIDEO_ID = Pattern.compile("[A-Za-z0-9_-]{11}");
+    private static final Runnable TICK = () -> {
+        tickScheduled = false;
+        schedule();
+    };
     private static final Pattern XML_TEXT = Pattern.compile(">([^<>]+)<", Pattern.DOTALL);
     private static volatile String currentVideo = "";
     private static volatile TrackStamp selectedTrack;
@@ -54,6 +55,8 @@ public final class ProfanityFilterPatch {
     private static String cachedRulesKey;
     private static Pattern cachedRules;
     private static boolean tickScheduled;
+    private static long lastPosition = -1;
+    private static int repeats;
     private static final ProfanityWebCaptions webCaptions = new ProfanityWebCaptions();
     // Main-thread only. One worker and a bounded cooldown prevent request storms
     // while swiping through videos or receiving repeated playback-clock callbacks.
@@ -64,14 +67,11 @@ public final class ProfanityFilterPatch {
         }
     };
 
-    private record TrackStamp(String video, String vss, String language) {}
-    private record Window(long start, long end) {}
-    private record CaptionData(TrackStamp track, List<Window> windows, int matches, int wordOffsets) {
-        boolean automatic() {
-            String vss = track.vss();
-            return vss.startsWith("a.") || vss.startsWith("ta.");
-        }
+    private record TrackStamp(String video, String vss, String language) {
+        boolean automatic() { return vss.startsWith("a.") || vss.startsWith("ta."); }
     }
+    private record Window(long start, long end) {}
+    private record CaptionData(TrackStamp track, List<Window> windows, int matches, int wordOffsets) {}
 
     private ProfanityFilterPatch() {}
 
@@ -81,14 +81,13 @@ public final class ProfanityFilterPatch {
     }
 
     public static boolean isEnabled() {
-        if (containsChannel(Settings.PROFANITY_NEVER_CHANNELS.get())) return false;
-        return Settings.PROFANITY_FILTER.get();
+        return Settings.PROFANITY_FILTER.get() && !containsChannel(Settings.PROFANITY_NEVER_CHANNELS.get());
     }
 
     /** Apply channel exceptions immediately while preserving user mute/ducking. */
     public static void channelRulesChanged() {
         Utils.runOnMainThreadNowOrLater(() -> {
-            updateMute(); schedule(); maybeFetchWordTiming();
+            schedule(); maybeFetchWordTiming();
         });
     }
 
@@ -132,7 +131,7 @@ public final class ProfanityFilterPatch {
             Map<String,String> params = AutoTranslateCaptionsPatch.captionParameters(track.patch_getUrl());
             if (params == null) return null;
             String video = params.get("v"), vss = track.patch_getVssId();
-            if (video == null || !video.matches("[A-Za-z0-9_-]{11}") || vss == null
+            if (video == null || !VIDEO_ID.matcher(video).matches() || vss == null
                     || vss.isEmpty()) return null;
             String language = track.patch_getLanguageCode();
             return new TrackStamp(video, vss, language == null ? "" : language);
@@ -156,8 +155,6 @@ public final class ProfanityFilterPatch {
             }
             // Native selection and caption parse callbacks can arrive in either order.
             // The schedule is looked up by player video ID, not by caption-track equality.
-            PlayerVolumePatch.setProfanityMuted(false);
-            updateMute();
             schedule();
             maybeFetchWordTiming();
         });
@@ -170,8 +167,6 @@ public final class ProfanityFilterPatch {
             if (video.equals(currentVideo)) return;
             currentVideo = video;
             if (selectedTrack != null && !video.equals(selectedTrack.video())) selectedTrack = null;
-            PlayerVolumePatch.setProfanityMuted(false);
-            updateMute();
             schedule();
             maybeFetchWordTiming();
         });
@@ -212,14 +207,17 @@ public final class ProfanityFilterPatch {
         try {
             ProfanitySchedule.Scan scanned = ProfanitySchedule.scan(
                     document, rules(), muteBufferMs(), muteDurationMs(),
-                    Settings.PROFANITY_SHORT_ESTIMATES.get());
+                    Settings.PROFANITY_SHORT_ESTIMATES.get(), stamp.automatic());
             List<Window> extracted = new ArrayList<>();
             for (ProfanitySchedule.Window w : scanned.windows()) {
                 extracted.add(new Window(w.start(), w.end()));
             }
             extracted = Collections.unmodifiableList(extracted);
             final List<Window> compiledWindows = extracted;
-            final int wordOffsets = ProfanityWebCaptions.wordOffsets(document);
+            // A repeated t=0 at every sentence, blank spans or a handful
+            // of offsets in a long transcript must not block better timing.
+            final int wordOffsets = scanned.timedTransitions() < Math.max(1, scanned.captionCount() / 8)
+                    ? 0 : scanned.timedTransitions();
             Utils.runOnMainThreadNowOrLater(() -> {
                 if (!isEnabled()) return;
                 if (selectedTrack != null && stamp.video().equals(selectedTrack.video())
@@ -236,13 +234,12 @@ public final class ProfanityFilterPatch {
                 boolean preferPrior = prior != null && (
                         prior.wordOffsets() > next.wordOffsets()
                         || prior.wordOffsets() == next.wordOffsets() && (
-                            prior.automatic() && !next.automatic()
+                            prior.track().automatic() && !next.track().automatic()
                             || prior.matches() > 0 && next.matches() == 0));
                 if (!preferPrior) captionCache.put(stamp.video(), next);
                 boolean playingVideo = stamp.video().equals(currentVideo)
                         || stamp.video().equals(VideoInformation.getVideoId());
                 if (!playingVideo) return;
-                updateMute();
                 schedule();
                 if (Settings.PROFANITY_DIAGNOSTICS.get()) {
                     CaptionData active = captionCache.get(stamp.video());
@@ -258,14 +255,17 @@ public final class ProfanityFilterPatch {
     }
 
     private static boolean sameLanguage(String first, String second) {
-        return first.split("-")[0].equalsIgnoreCase(second.split("-")[0]);
+        int a = first.indexOf('-'), b = second.indexOf('-');
+        int length = a < 0 ? first.length() : a;
+        return length == (b < 0 ? second.length() : b)
+                && first.regionMatches(true, 0, second, 0, length);
     }
 
     /** Acquisition works with CC hidden; all network requests originate on Android. */
     private static void maybeFetchWordTiming() {
         if (webFetchRunning || !isEnabled() || !Settings.PROFANITY_WEB_TIMING.get()) return;
         String video = VideoInformation.getVideoId();
-        if (video == null || !video.matches("[A-Za-z0-9_-]{11}")) return;
+        if (video == null || !VIDEO_ID.matcher(video).matches()) return;
         String language = selectedTrack != null && video.equals(selectedTrack.video())
                 ? selectedTrack.language() : java.util.Locale.getDefault().getLanguage();
         CaptionData prior = captionCache.get(video);
@@ -344,62 +344,70 @@ public final class ProfanityFilterPatch {
         return out.append(xml, from, xml.length()).toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    /** Called by playback clock; the follow-up clock helps keep short mute windows accurate. */
+    /** Player notifications cover seeks, speed changes and playback resuming. */
     public static void videoTimeChanged(long timeMs) {
-        updateMute();
-        schedule();
-        maybeFetchWordTiming();
-    }
-
-    private static void schedule() {
-        if (tickScheduled || !isEnabled() || !PlayerVolumePatch.isAudioPlaying()) return;
-        String video = VideoInformation.getVideoId();
-        CaptionData current = video == null ? null : captionCache.get(video);
-        boolean transcriptForCurrentVideo = current != null && !current.windows().isEmpty();
-        if (!transcriptForCurrentVideo && !Settings.PROFANITY_TEST_AUDIO.get()) return;
-        tickScheduled = true;
-        MAIN.postDelayed(() -> {
-            tickScheduled = false;
-            updateMute();
+        Utils.runOnMainThreadNowOrLater(() -> {
             schedule();
-        }, TICK_MS);
+            maybeFetchWordTiming();
+        });
     }
 
-    private static void updateMute() {
+    // Only the main thread owns the pending timer. A wakeup is an invitation
+    // to re-read the player, never permission to toggle volume from wall time.
+    private static void schedule() {
+        if (tickScheduled) {
+            MAIN.removeCallbacks(TICK);
+            tickScheduled = false;
+        }
         String video = VideoInformation.getVideoId();
-        if (!isEnabled()
-                || !PlayerVolumePatch.isAudioPlaying()
-                || video == null || video.isEmpty()) {
+        if (!isEnabled() || video == null || video.isEmpty() || !PlayerVolumePatch.isAudioPlaying()) {
+            PlayerVolumePatch.setProfanityMuted(false);
+            return;
+        }
+        CaptionData data = captionCache.get(video);
+        boolean testing = Settings.PROFANITY_TEST_AUDIO.get();
+        if (!testing && (data == null || data.windows().isEmpty())) {
             PlayerVolumePatch.setProfanityMuted(false);
             return;
         }
         long time = VideoInformation.getVideoTime();
-        // Test mode does not require captions or the separate onVideoId hook.
-        if (Settings.PROFANITY_TEST_AUDIO.get() && time >= 0 && time < 5000) {
-            PlayerVolumePatch.setProfanityMuted(true);
-            return;
-        }
-        // Caption requests can complete before or after selection / video-ID hooks.
-        // Resynchronize on the actual playing video rather than stale callback state.
-        CaptionData data = captionCache.get(video);
-        if (data == null || time < 0) {
+        if (time < 0) {
             PlayerVolumePatch.setProfanityMuted(false);
             return;
         }
-        List<Window> currentWindows = data.windows();
-        if (currentWindows.isEmpty()) {
+        repeats = time == lastPosition ? Math.min(8, repeats + 1) : 0;
+        lastPosition = time;
+        if (testing && time < 5000) {
+            applyUntil(true, 5000 - time);
+            return;
+        }
+        List<Window> windows = data == null ? Collections.emptyList() : data.windows();
+        // First interval whose exclusive end has not yet passed.
+        int low = 0, high = windows.size();
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (windows.get(mid).end() <= time) low = mid + 1;
+            else high = mid;
+        }
+        if (low == windows.size()) {
             PlayerVolumePatch.setProfanityMuted(false);
             return;
         }
-        int low = 0, high = currentWindows.size() - 1, candidate = -1;
-        while (low <= high) {
-            int i = (low + high) >>> 1;
-            if (currentWindows.get(i).start() <= time) {
-                candidate = i;
-                low = i + 1;
-            } else high = i - 1;
-        }
-        PlayerVolumePatch.setProfanityMuted(candidate >= 0
-                && time < currentWindows.get(candidate).end());
+        Window next = windows.get(low);
+        boolean inside = time >= next.start();
+        applyUntil(inside, (inside ? next.end() : next.start()) - time);
+    }
+
+    private static void applyUntil(boolean mute, long remainingMs) {
+        PlayerVolumePatch.setProfanityMuted(mute);
+        float speed = VideoInformation.getPlaybackSpeed();
+        if (!(speed > 0 && speed <= 16)) speed = 1;
+        long wallMs = (long) (remainingMs / (double) speed);
+        // Check periodically to notice speed/track changes. Tighten the
+        // interval near an edge; avoid a busy loop on a stalled player.
+        long delay = wallMs > 32 ? Math.min(mute ? 32 : 250, wallMs - 16)
+                : Math.max(4, Math.min(12, wallMs));
+        if (repeats >= 3) delay = Math.max(delay, 32);
+        tickScheduled = MAIN.postDelayed(TICK, delay);
     }
 }

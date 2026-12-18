@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0 - caption timing alpha
+
+- Preserve timestamps around speaker arrows, spaces, punctuation and censored-word markers. Join untimed fragments to their spoken group and preserve intentional partial matches.
+- Add bounded early and late protection for automatic word timings. Keep gaps between separate windows audible and retain manual-caption timing and zero-buffer behavior.
+- Use playback speed and the next boundary to schedule checks. Re-read the player clock when each timer fires and back off during stalls.
+- Count useful timestamp transitions so sparse or repeated zero offsets cannot suppress better timed captions.
+
 ## 0.10.1 - simplified settings alpha
 
 - Native Android 14 verification passed for the six-entry main screen, grouped controls, word/channel editing and live channel toolbar alongside all 115 selected patches. Original tested settings restored; temporary helper removed.

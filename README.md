@@ -2,7 +2,9 @@
 
 Mute profanity in the Android YouTube app using caption word timing. Runs on your phone, works with automatic and creator captions, and lets you customize words, regular expressions, caption masking, and channel exceptions.
 
-**Public alpha 0.10.1.** Includes an editable word list plus a channel-page whitelist button and searchable channel editor. Existing word-list choices and whitelist entries carry forward. Settings are grouped into Words, Whitelisted channels, Mute timing and Advanced settings; preset switches and Always censor are removed from the interface. The earlier v0.8 runtime passed a real-phone listening check; the editors and channel button passed native Android checks in 0.10.0. The simplified 0.10.1 screen and grouped menus also passed native Android checks. See [testing and limits](TESTING.md).
+**0.11.0 timing update (alpha).** The filter now accounts for playback speed and handles speaker changes, punctuation and rapid speech more accurately. Your saved word list and channel whitelist still apply. See [testing and limits](TESTING.md).
+
+**Already using this source?** Refresh YouTube Censor in Morphe Manager, check for version 0.11.0, then repatch a clean, supported YouTube APK with your existing selections and signing key. Enable pre-release patches if the update is hidden. Refreshing the source alone leaves the installed app unchanged.
 
 ## Install on Android
 
@@ -12,7 +14,11 @@ Mute profanity in the Android YouTube app using caption word timing. Runs on you
 4. Select a clean, supported YouTube APK. **21.30.216 is the version tested here.** Obtain it yourself from a source you trust; no YouTube APK is distributed here. In the patch list, select **YouTube Censor** along with the other patches you want, then patch and install. For non-root installation, retain **GmsCore support** and follow [Morphe's installation guide](https://github.com/MorpheApp/morphe-manager/blob/main/docs/patching-simple-mode.md) for the required GmsCore app.
 5. In the patched app, open **Settings > Morphe > Player > YouTube Censor**. Under **Mute timing**, leave **Fetch word timing on this device** enabled. Restart the app after changing settings when prompted. Keep **Advanced settings > Test audio muting (first 5 seconds)** off for normal viewing.
 
-If the add-source link does not launch Manager, use the manual Remote method above. If your Manager hides alpha releases, enable **Pre-release patches** for this source. If remote import is unavailable, download `youtube-censor.mpp` from [Releases](https://github.com/Cristian2737/YouTube-Censor/releases/tag/v0.10.1) and add it using **Sources > + > Local**; local sources require manual updates.
+If the add-source link does not launch Manager, use the manual Remote method above. If your Manager hides alpha releases, enable **Pre-release patches** for this source. If remote import is unavailable, download `youtube-censor.mpp` from [Releases](https://github.com/Cristian2737/YouTube-Censor/releases/tag/v0.11.0) and add it using **Sources > + > Local**; local sources require manual updates.
+
+### Timing settings
+
+Start with **Mute before word** at 150 ms. For automatic word captions the filter allows up to 40 ms of extra lead and up to 80 ms after short words. Lower the buffer if nearby speech is clipped. A zero buffer follows the supplied timestamps without those guards. Sentence-only captions still use estimated timings. Restart YouTube after adjusting settings to reload the schedule.
 
 ### Updating an existing patched YouTube app
 

@@ -237,7 +237,7 @@ def install(root: Path) -> None:
         source = "https://github.com/Cristian2737/YouTube-Censor"
         author = "Cristian2737"''')
 
-    inject(root / "gradle.properties", "version = 2.2.0", "version = 0.10.1")
+    inject(root / "gradle.properties", "version = 2.2.0", "version = 0.11.0")
 
     print("Installed YouTube Censor. Run: ./gradlew buildAndroid")
 

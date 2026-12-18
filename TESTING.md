@@ -1,5 +1,11 @@
 # Testing and release limits
 
+## 0.11.0 timing tests
+
+Run the host checks in the release workflow on JDK 21 after applying the overlay to a clean upstream checkout. The runtime double checks volume composition, seeks, pauses, speed changes, stalled clocks, timer cancellation, sparse timestamps and a word beyond 93 minutes. Synthetic timing cases include speaker arrows, nonbreaking-space placeholders, multiple formatting spans with a common time, partial matches, clean gaps and consecutive hits. The 41 unchanged ContentAngel fixtures still check all starts. For the 37 trailing-space cases, the expected end now comes from the next spoken timestamp.
+
+For a playback check, enable on-device word timing and disable the five-second audio test. Use a long automatic-caption video and compare a fast word, a speaker change, a word after a pause, and two nearby words. Listen from several seconds before each spot, then repeat after seeking and changing speeds. Confirm that the release preserves any user mute or ducking. Host timers cannot measure Android audio-output latency. Missing captions, wrong word timestamps and buffering can still cause errors.
+
 ## Runtime tested on Android
 
 The v0.8 candidate was tested on a Motorola moto g play (2024), Android 14, YouTube 21.30.216. Video: https://www.youtube.com/watch?v=8_vTxsB3IYA (ibz).

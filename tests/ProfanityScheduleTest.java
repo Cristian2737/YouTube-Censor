@@ -43,7 +43,7 @@ public final class ProfanityScheduleTest {
         check(wordTimed.matchCount() == 1, "one detected profanity word");
         check(wordTimed.windows().size() == 1, "one mute window");
         check(wordTimed.windows().get(0).start() <= 1850, "muting begins before word");
-        check(wordTimed.windows().get(0).end() == 2170, "word ends before trailing space and next word");
+        check(wordTimed.windows().get(0).end() == 2250, "trailing space does not steal speech time");
 
         var terminal = ProfanitySchedule.scan(doc(
                 "<p t=\"1000\" d=\"12000\"><s>well </s><s t=\"300\">shit</s></p>"
@@ -105,6 +105,41 @@ public final class ProfanityScheduleTest {
         var unicodeToken=ProfanitySchedule.scan(doc("<p t=\"1000\" d=\"12000\">[\u00a0__\u00a0]</p>"),all,150,500,true);
         check(unicodeToken.windows().get(0).end()==1500,"native placeholder counted as one word");
 
+        var fast = doc("<p t=\"5600000\" d=\"8000\"><s>it</s>"
+                + "<s t=\"200\"> [\u00a0__\u00a0]!</s><s t=\"440\"> is</s><s t=\"600\"> over</s></p>");
+        check(ProfanitySchedule.scan(fast,all,0,1500,true,true).windows().equals(
+                java.util.List.of(new ProfanitySchedule.Window(5600200,5600440))),
+                "preserve the complete long-form timestamp at zero buffer");
+        check(ProfanitySchedule.scan(fast,all,150,1500,true,true).windows().equals(
+                java.util.List.of(new ProfanitySchedule.Window(5600010,5600515))),
+                "ASR protects both edges of a fast marker");
+        check(ProfanitySchedule.scan(fast,all,150,1500,true,false).windows().equals(
+                java.util.List.of(new ProfanitySchedule.Window(5600050,5600440))),
+                "manual timed captions retain the requested lead");
+        var spaced = doc("<p t=\"1000\" d=\"4000\"><s>shit</s><s t=\"300\"> a</s>"
+                + "<s t=\"400\"> shit</s><s t=\"700\"> yes</s></p>");
+        check(ProfanitySchedule.scan(spaced,all,0,1500,true,true).windows().size()==2,
+                "preserve 100 ms of clean speech between intervals");
+        var split = doc("<p t=\"3000\" d=\"8000\"><s>fine</s><s t=\"400\"> sh</s>"
+                + "<s>i</s><s t=\"400\">t</s><s t=\"430\"> </s><s t=\"690\">fine</s></p>");
+        check(ProfanitySchedule.scan(split,all,0,1500,true).windows().equals(
+                java.util.List.of(new ProfanitySchedule.Window(3400,3690))),
+                "untimed, repeated and blank formatting spans use the next spoken anchor");
+        var adjacent = doc("<p t=\"0\" d=\"1000\"><s>shit</s><s t=\"200\"> shit</s>"
+                + "<s t=\"400\"> good</s></p>");
+        check(ProfanitySchedule.scan(adjacent,all,150,1500,true,true).windows().equals(
+                java.util.List.of(new ProfanitySchedule.Window(0,475))),
+                "two rapid detections stay muted without a volume blip");
+        var speaker = doc("<p t=\"4600000\" d=\"3000\"><s>&gt;&gt; [\u00a0__\u00a0]</s>"
+                + "<s t=\"440\"> the</s><s t=\"560\"> rest</s></p>");
+        check(ProfanitySchedule.scan(speaker,all,150,1500,true,true).windows().equals(
+                java.util.List.of(new ProfanitySchedule.Window(4599810,4600500))),
+                "speaker arrows are silent and leave at least half the next 120 ms word");
+        check(ProfanitySchedule.scan(speaker,all,0,1500,true,true).timedTransitions()==2,
+                "count distinct spoken transitions during scan");
+        var zero = doc("<p t=\"3500\" d=\"3000\"><s t=\"0\">hello</s><s t=\"0\"> there</s></p>");
+        check(ProfanitySchedule.scan(zero,all,0,1500,true,true).timedTransitions()==0,
+                "sentence-only zero offsets cannot block word timing");
         System.out.println("PASS: " + checks + " profanity-rule and timing checks");
     }
 }
